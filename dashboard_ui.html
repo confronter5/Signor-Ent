@@ -690,9 +690,64 @@
         html.no-glow .sidebar-item.active {
             box-shadow: none !important;
         }
+
+        /* ========== FESTIVE FALLING EMOJIS / ICONS (Happy Holidays) ========== */
+        #festiveRain {
+            position: fixed;
+            inset: 0;
+            pointer-events: none;
+            z-index: 99990;
+            overflow: hidden;
+        }
+        .festive-item {
+            position: absolute;
+            top: -40px;
+            font-size: 18px;
+            line-height: 1;
+            user-select: none;
+            will-change: transform, opacity;
+            animation: festiveFall linear infinite;
+            opacity: 0.9;
+            filter: drop-shadow(0 0 4px rgba(255,255,255,0.25));
+        }
+        @keyframes festiveFall {
+            0%   { transform: translateY(-10vh) translateX(0) rotate(0deg); opacity: 0; }
+            8%   { opacity: 0.95; }
+            90%  { opacity: 0.9; }
+            100% { transform: translateY(110vh) translateX(var(--sway, 30px)) rotate(var(--spin, 360deg)); opacity: 0; }
+        }
+        /* Slightly different sizes & speeds look more natural */
+        .festive-item.s1 { font-size: 14px; }
+        .festive-item.s2 { font-size: 18px; }
+        .festive-item.s3 { font-size: 22px; }
+        .festive-item.s4 { font-size: 26px; }
+
+        /* Soft festive banner (optional, top of page) */
+        .festive-banner {
+            position: sticky;
+            top: 56px;
+            z-index: 190;
+            text-align: center;
+            padding: 6px 12px;
+            font-size: 12px;
+            font-weight: 700;
+            letter-spacing: 0.4px;
+            background: linear-gradient(90deg, rgba(255,59,48,0.15), rgba(251,191,36,0.15), rgba(34,197,94,0.15), rgba(96,165,250,0.15));
+            border-bottom: 1px solid var(--border);
+            color: var(--text-primary);
+        }
+        .festive-banner span {
+            background: linear-gradient(90deg, #ff3b30, #fbbf24, #22c55e, #60a5fa, #f472b6);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+            background-clip: text;
+        }
 </style>
 </head>
 <body>
+
+    <!-- Festive falling emojis / icons overlay -->
+    <div id="festiveRain" aria-hidden="true"></div>
 
     <div class="password-gate" id="passwordGate">
         <div class="gate-card" id="gateCard">
@@ -732,6 +787,7 @@
             <button class="sidebar-item" onclick="showPage('settings', this)"><i class="fas fa-cog"></i> Settings</button>
             <button class="sidebar-item" onclick="showPage('database', this)"><i class="fas fa-database"></i> Database</button>
             <button class="sidebar-item" onclick="toggleGlow()" id="glowToggleBtn" style="margin-top:6px;"><i class="fas fa-sun"></i> Glow: ON</button>
+            <button class="sidebar-item" onclick="toggleFestive()" id="festiveToggleBtn" style="margin-top:4px;"><i class="fas fa-snowflake"></i> Festive: ON</button>
             <button class="sidebar-item" onclick="triggerGetApp()" style="margin-top:8px; background:var(--accent-dim); color:var(--accent);">
                 <i class="fas fa-download"></i> Get App
             </button>
@@ -753,6 +809,11 @@
                 <button class="topbar-btn" onclick="refreshAll()" title="Refresh"><i class="fas fa-sync-alt"></i></button>
                 <button class="topbar-btn" onclick="logout()" title="Logout"><i class="fas fa-sign-out-alt"></i></button>
             </div>
+        </div>
+
+        <!-- Festive season banner -->
+        <div class="festive-banner" id="festiveBanner">
+            🎄 <span>Happy Festive Season from Confronter</span> ✨ Stay blessed & enjoy one family🎁
         </div>
 
         <div class="container">
@@ -1957,7 +2018,44 @@
             if(btn){ btn.classList.remove('btn-secondary'); btn.classList.add('btn-primary'); }
         }
 
-        function initDashboard(){loadStats();loadMovies();loadBundles();loadUsers();loadPayments();loadSubs();loadMessages();loadSettings();loadDbStatus();setInterval(()=>{loadStats();loadPayments();loadDbStatus();},25000);}
+        /* ========== Festive falling emojis / icons ========== */
+        function startFestiveRain() {
+            const container = document.getElementById('festiveRain');
+            if (!container) return;
+            // Don't create twice
+            if (container.dataset.active === '1') return;
+            container.dataset.active = '1';
+
+            const icons = [
+                '🎄','❄️','⭐','🎁','🎅','🦌','✨','🌟','🔔','🕯️',
+                '🌸','🌺','🌼','🌻','💐','🎀','🧧','🎊','🎉','🥳',
+                '💖','💝','⛄','🎿','🍭','🍪','🥛','🌟','✨','🎄'
+            ];
+            const COUNT = 28; // number of falling items on screen
+
+            for (let i = 0; i < COUNT; i++) {
+                const el = document.createElement('span');
+                el.className = 'festive-item s' + (1 + (i % 4));
+                el.textContent = icons[i % icons.length];
+                el.style.left = (Math.random() * 100) + 'vw';
+                el.style.setProperty('--sway', ((Math.random() * 80) - 40) + 'px');
+                el.style.setProperty('--spin', (Math.random() > 0.5 ? 360 : -360) + 'deg');
+                const duration = 7 + Math.random() * 9;   // 7–16s fall
+                const delay = Math.random() * 12;         // staggered start
+                el.style.animationDuration = duration + 's';
+                el.style.animationDelay = delay + 's';
+                container.appendChild(el);
+            }
+        }
+
+        // Start festive rain as soon as page loads (login screen + dashboard)
+        (function(){ startFestiveRain(); })();
+
+        function initDashboard(){
+            loadStats();loadMovies();loadBundles();loadUsers();loadPayments();loadSubs();loadMessages();loadSettings();loadDbStatus();
+            setInterval(()=>{loadStats();loadPayments();loadDbStatus();},25000);
+            startFestiveRain(); // ensure it keeps running after login
+        }
     </script>
 
 <!-- App install (APK-style progress) -->
@@ -2132,6 +2230,37 @@ function processEditPosterFile(file){
             document.documentElement.classList.add('no-glow');
             const btn = document.getElementById('glowToggleBtn');
             if(btn) btn.innerHTML = '<i class="fas fa-moon"></i> Card Glow: OFF';
+        }
+    })();
+
+    function toggleFestive(){
+        const rain = document.getElementById('festiveRain');
+        const banner = document.getElementById('festiveBanner');
+        const btn = document.getElementById('festiveToggleBtn');
+        if(!rain) return;
+        const isOff = rain.style.display === 'none';
+        if(isOff){
+            rain.style.display = '';
+            if(banner) banner.style.display = '';
+            if(btn) btn.innerHTML = '<i class="fas fa-snowflake"></i> Festive: ON';
+            localStorage.setItem('dashFestiveOff', '0');
+            // Restart particles if empty
+            if(!rain.children.length){ rain.dataset.active = ''; startFestiveRain(); }
+        } else {
+            rain.style.display = 'none';
+            if(banner) banner.style.display = 'none';
+            if(btn) btn.innerHTML = '<i class="fas fa-snowflake"></i> Festive: OFF';
+            localStorage.setItem('dashFestiveOff', '1');
+        }
+    }
+    (function(){
+        if(localStorage.getItem('dashFestiveOff') === '1'){
+            const rain = document.getElementById('festiveRain');
+            const banner = document.getElementById('festiveBanner');
+            const btn = document.getElementById('festiveToggleBtn');
+            if(rain) rain.style.display = 'none';
+            if(banner) banner.style.display = 'none';
+            if(btn) btn.innerHTML = '<i class="fas fa-snowflake"></i> Festive: OFF';
         }
     })();
 
