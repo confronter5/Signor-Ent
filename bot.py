@@ -111,7 +111,10 @@ START_IMAGE_URL = os.environ.get('START_IMAGE_URL', '')
 ADMIN_LINK = os.environ.get('ADMIN_LINK', '')
 PAYSTACK_SECRET_KEY = os.environ['PAYSTACK_SECRET_KEY']
 PAYSTACK_PUBLIC_KEY = os.environ.get('PAYSTACK_PUBLIC_KEY', '')
-WEBHOOK_URL = os.environ.get('WEBHOOK_URL', '')
+WEBHOOK_URL = (os.environ.get('WEBHOOK_URL', '') or '').strip().rstrip('/')
+# If env has .../webhook by mistake, strip so code can append /webhook and /makamesco-callback
+if WEBHOOK_URL.lower().endswith('/webhook'):
+    WEBHOOK_URL = WEBHOOK_URL[:-8].rstrip('/')
 PORT = int(os.environ.get('PORT', 10000))
 PUBLIC_CHANNEL_USERNAME = os.environ.get('PUBLIC_CHANNEL_USERNAME', '')
 VISIT_CHANNEL_LINK = os.environ.get('VISIT_CHANNEL_LINK', '')
@@ -133,6 +136,7 @@ HELP_TEXT = os.environ.get('HELP_TEXT', '''🎦 {BOT_DISPLAY_NAME} 🍿
 🤖 /mybot — Manage your bot
 🤖 /dev — Developer info
 🏓 /ping — Test if bot is active
+❌ /cancel — Cancel pending payment / phone / wallet (unstick ops)
 ❓ /help — Show this help
 
 🎁 Cart Discount (auto):
@@ -334,7 +338,7 @@ def _load_premium_emoji_map() -> dict:
         "🏷": "5431499171045581032",
         "★": "5435957248314579621",
         "☆": "5435957248314579621",
-        "💲": "5375296873982604963",
+        "💳": "5375296873982604963",
         "💵": "5375296873982604963",
         "🔵": "5471952986970267163",
         "🟠": "5438496463044752972",
@@ -353,7 +357,7 @@ def _load_premium_emoji_map() -> dict:
         "📼": "5375464961822695044",
         "🔉": "5469903029144657419",
         "🔊": "5469903029144657419",
-        "💲": "5375296873982604963",
+        "💳": "5375296873982604963",
         "🤑": "5375296873982604963",
         "🧾": "5431577498364158238",
         "🪪": "5422683699130933153",
@@ -434,7 +438,7 @@ def _load_premium_emoji_map() -> dict:
         "💰": "5409048419211682843",
         "💵": "5375296873982604963",
         "💸": "5375296873982604963",
-        "💲": "5366352986840772584",
+        "💳": "5366352986840772584",
         "💳": "5422683699130933153",
         "🪙": "5379600444098093058",
         "🛒": "5431499171045581032",
@@ -1037,47 +1041,94 @@ def to_small_caps(text: str) -> str:
     except Exception:
         return str(text)
 
-def build_mpesa_prompt_text(amount, extra_lines=None, user_id=None, original_amount=None, discount=None) -> str:
-    """M-Pesa prompt with menu style box. Shows discount when original_amount > amount."""
-    items = []
-    if extra_lines:
-        for x in extra_lines:
-            s = str(x).strip()
-            if s:
-                items.append({"label": s, "value": ""})
+# Mathematical Serif Bold (𝐓𝐡𝐢𝐬 𝐟𝐨𝐧𝐭) — titles
+_BOLD_SERIF_MAP = str.maketrans(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
+    "𝐀𝐁𝐂𝐃𝐄𝐅𝐆𝐇𝐈𝐉𝐊𝐋𝐌𝐍𝐎𝐏𝐐𝐑𝐒𝐓𝐔𝐕𝐖𝐗𝐘𝐙𝐚𝐛𝐜𝐝𝐞𝐟𝐠𝐡𝐢𝐣𝐤𝐥𝐦𝐧𝐨𝐩𝐪𝐫𝐬𝐭𝐮𝐯𝐰𝐱𝐲𝐳𝟎𝟏𝟐𝟑𝟒𝟓𝟔𝟕𝟖𝟗"
+)
+# Mathematical Bold Italic (𝒂𝒏𝒅 𝒕𝒉𝒊𝒔 𝒇𝒐𝒏𝒕) — body
+_ITALIC_BOLD_MAP = str.maketrans(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+    "𝑨𝑩𝑪𝑫𝑬𝑭𝑮𝑯𝑰𝑱𝑲𝑳𝑴𝑵𝑶𝑷𝑸𝑹𝑺𝑻𝑼𝑽𝑾𝑿𝒀𝒁𝒂𝒃𝒄𝒅𝒆𝒇𝒈𝒉𝒊𝒋𝒌𝒍𝒎𝒏𝒐𝒑𝒒𝒓𝒔𝒕𝒖𝒗𝒘𝒙𝒚𝒛"
+)
+
+def to_bold_serif(text: str) -> str:
+    """Serif bold look for titles."""
+    try:
+        return str(text).translate(_BOLD_SERIF_MAP)
+    except Exception:
+        return str(text)
+
+def to_italic_bold(text: str) -> str:
+    """Bold italic look for body text."""
+    try:
+        return str(text).translate(_ITALIC_BOLD_MAP)
+    except Exception:
+        return str(text)
+
+def style_title(text: str) -> str:
+    """Primary title — respects global /togglefont setting."""
+    key = get_font_style()
+    info = FONT_STYLES.get(key) or FONT_STYLES["default"]
+    return _apply_font_map(str(text or ""), info.get("title", "bold_serif"))
+
+def style_sub(text: str) -> str:
+    """Body / subtitle — respects global /togglefont setting."""
+    key = get_font_style()
+    info = FONT_STYLES.get(key) or FONT_STYLES["default"]
+    return _apply_font_map(str(text or ""), info.get("body", "italic_bold"))
+
+
+def wallet_topup_credit(amount: int) -> tuple:
+    """Return (pay_amount, credit_amount, bonus). Bonus 20% when pay >= 100."""
+    try:
+        pay = int(amount or 0)
+    except Exception:
+        pay = 0
+    if pay >= 100:
+        bonus = int(round(pay * 0.20))
+        return pay, pay + bonus, bonus
+    return pay, pay, 0
+
+def build_mpesa_prompt_text(amount, extra_lines=None, user_id=None, original_amount=None, discount=None, for_wallet_topup=False) -> str:
+    """Short M-Pesa / wallet prompt — minimal wording."""
     try:
         amt = int(amount or 0)
     except Exception:
         amt = amount
-    try:
-        orig = int(original_amount) if original_amount is not None else None
-    except Exception:
-        orig = None
-    try:
-        disc = int(discount) if discount is not None else None
-    except Exception:
-        disc = None
-    if orig is not None and disc is not None and disc > 0:
-        items.append({"label": f"≼{to_small_caps('SUBTOTAL')}:", "value": f"{orig} KES"})
-        items.append({"label": f"🎁 {to_small_caps('DISCOUNT')}:", "value": f"-{disc} KES"})
-        items.append({"label": f"≼{to_small_caps('YOU PAY')}:", "value": f"{amt} KES"})
+    lines = []
+    if for_wallet_topup:
+        pay, credit, bonus = wallet_topup_credit(amt)
+        lines.append(f"💳 {style_title('Wallet Top-up')}")
+        lines.append(f"{style_sub('You pay')}: {pay} KES")
+        if bonus > 0:
+            lines.append(f"{style_sub('Bonus 20%')}: +{bonus} KES")
+            lines.append(f"{style_sub('You get')}: {credit} KES")
+        else:
+            lines.append(f"{style_sub('You get')}: {credit} KES")
+            lines.append(style_sub("Bonus 20% from 100 KES+"))
+        lines.append(f"{style_sub('Send M-Pesa no.')}")
+        lines.append("07XXXXXXXX  or  2547XXXXXXXX")
+        lines.append(style_sub("Enter PIN — funds added"))
     else:
-        items.append({"label": f"≼{to_small_caps('AMOUNT')}:", "value": f"{amt} KES"})
-    items.extend([
-        {"label": f"≼{to_small_caps('SEND YOUR M-PESA NO. IN ONE OF THESE FORMATS')}:", "value": ""},
-        {"label": f"≼{to_small_caps('SAFARICOM OR AIRTEL')}≽:", "value": ""},
-        {"label": "➨ 0712345678", "value": ""},
-        {"label": "➨ 0123456789", "value": ""},
-        {"label": "➠ 254712345678", "value": ""},
-        {"label": "➠ 254123456789", "value": ""},
-        {"label": f"≼{to_small_caps('ENTER PIN ON PHONE — CONTENT DELIVERS INSTANTLY')}.", "value": ""},
-    ])
-    title = to_small_caps("M-PESA PAYMENT")
-    try:
-        return render_menu_for_user(user_id, title, items)
-    except Exception:
-        lines = [title] + [f"{i.get('label','')} {i.get('value','')}".strip() for i in items]
-        return "\n".join(lines)
+        lines.append(f"📱 {style_title('M-Pesa')}")
+        if original_amount is not None and discount is not None:
+            try:
+                if int(discount) > 0:
+                    lines.append(f"{style_sub('Subtotal')}: {int(original_amount)} KES")
+                    lines.append(f"{style_sub('Discount')}: -{int(discount)} KES")
+            except Exception:
+                pass
+        lines.append(f"{style_sub('Pay')}: {amt} KES")
+        lines.append(f"{style_sub('Send M-Pesa no.')}")
+        lines.append("07XXXXXXXX  or  2547XXXXXXXX")
+        lines.append(style_sub("Enter PIN — delivers"))
+    if extra_lines:
+        for x in extra_lines:
+            s = str(x).strip()
+            if s:
+                lines.insert(1, s)
+    return "\n".join(lines)
 
 MENU_STYLES = {
     "confronter01": {"name": "Confronter Style 1", "description": "➨| prefix lines", "renderer": "render_confronter01"},
@@ -1803,6 +1854,189 @@ def get_active_genre_rows():
     return GENRE_BUTTONS_FULL if get_genre_style() == "full" else GENRE_BUTTONS_COMPACT
 
 
+# ---- Home style: "modern" (new wallet/cart menu) vs "king" (classic with user count + Single price + genres) ----
+def get_home_style() -> str:
+    """Return 'modern' or 'king' (classic start menu)."""
+    cached = _cache_get("home_style", ttl=30)
+    if cached is not None:
+        return cached
+    if not mongodb_connected or settings_collection is None:
+        return "modern"
+    try:
+        s = settings_collection.find_one({"key": "home_style"})
+        v = (s or {}).get("value") or "modern"
+        v = "king" if str(v).lower() in ("king", "classic", "old") else "modern"
+    except Exception:
+        v = "modern"
+    return _cache_set("home_style", v)
+
+def set_home_style(style: str):
+    style = "king" if str(style).lower() in ("king", "classic", "old") else "modern"
+    if not mongodb_connected or settings_collection is None:
+        return
+    settings_collection.update_one(
+        {"key": "home_style"},
+        {"$set": {"value": style, "updated_at": datetime.utcnow()}},
+        upsert=True,
+    )
+    _FAST_CACHE.pop("home_style", None)
+    _FAST_CACHE_TS.pop("home_style", None)
+    _cache_set("home_style", style)
+
+
+# ---- Global font style applied to titles / body via style_title / style_sub ----
+FONT_STYLES = {
+    "default": {"name": "Default (Serif Bold + Italic)", "title": "bold_serif", "body": "italic_bold"},
+    "monospace": {"name": "Monospace", "title": "monospace", "body": "monospace"},
+    "serif_bold": {"name": "Serif Bold", "title": "bold_serif", "body": "bold_serif"},
+    "serif": {"name": "Serif", "title": "serif", "body": "serif"},
+    "sans": {"name": "Sans", "title": "sans", "body": "sans"},
+    "sans_bold": {"name": "Sans Bold", "title": "sans_bold", "body": "sans_bold"},
+    "italic": {"name": "Italic", "title": "italic", "body": "italic"},
+    "italic_bold": {"name": "Italic Bold", "title": "italic_bold", "body": "italic_bold"},
+    "sans_serif": {"name": "Sans-Serif", "title": "sans", "body": "sans"},
+    "small_caps": {"name": "Small Caps", "title": "small_caps", "body": "small_caps"},
+}
+
+_MONOSPACE_MAP = str.maketrans(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
+    "𝙰𝙱𝙲𝙳𝙴𝙵𝙶𝙷𝙸𝙹𝙺𝙻𝙼𝙽𝙾𝙿𝚀𝚁𝚂𝚃𝚄𝚅𝚆𝚇𝚈𝚉𝚊𝚋𝚌𝚍𝚎𝚏𝚐𝚑𝚒𝚓𝚔𝚕𝚖𝚗𝚘𝚙𝚚𝚛𝚜𝚝𝚞𝚟𝚠𝚡𝚢𝚣𝟶𝟷𝟸𝟹𝟺𝟻𝟼𝟽𝟾𝟿"
+)
+_SANS_MAP = str.maketrans(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
+    "𝖠𝖡𝖢𝖣𝖤𝖥𝖦𝖧𝖨𝖩𝖪𝖫𝖬𝖭𝖮𝖯𝖰𝖱𝖲𝖳𝖴𝖵𝖶𝖷𝖸𝖹𝖺𝖻𝖼𝖽𝖾𝖿𝗀𝗁𝗂𝗃𝗄𝗅𝗆𝗇𝗈𝗉𝗊𝗋𝗌𝗍𝗎𝗏𝗐𝗑𝗒𝗓𝟢𝟣𝟤𝟥𝟦𝟧𝟨𝟩𝟪𝟫"
+)
+_SANS_BOLD_MAP = str.maketrans(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
+    "𝗔𝗕𝗖𝗗𝗘𝗙𝗚𝗛𝗜𝗝𝗞𝗟𝗠𝗡𝗢𝗣𝗤𝗥𝗦𝗧𝗨𝗩𝗪𝗫𝗬𝗭𝗮𝗯𝗰𝗱𝗲𝗳𝗴𝗵𝗶𝗷𝗸𝗹𝗺𝗻𝗼𝗽𝗾𝗿𝘀𝘁𝘂𝘃𝘄𝘅𝘆𝘇𝟬𝟭𝟮𝟯𝟰𝟱𝟲𝟳𝟴𝟵"
+)
+_ITALIC_MAP = str.maketrans(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+    "𝐴𝐵𝐶𝐷𝐸𝐹𝐺𝐻𝐼𝐽𝐾𝐿𝑀𝑁𝑂𝑃𝑄𝑅𝑆𝑇𝑈𝑉𝑊𝑋𝑌𝑍𝑎𝑏𝑐𝑑𝑒𝑓𝑔ℎ𝑖𝑗𝑘𝑙𝑚𝑛𝑜𝑝𝑞𝑟𝑠𝑡𝑢𝑣𝑤𝑥𝑦𝑧"
+)
+
+def _apply_font_map(text: str, which: str) -> str:
+    if not text:
+        return text
+    try:
+        if which == "bold_serif":
+            return str(text).translate(_BOLD_SERIF_MAP)
+        if which == "italic_bold":
+            return str(text).translate(_ITALIC_BOLD_MAP)
+        if which == "monospace":
+            return str(text).translate(_MONOSPACE_MAP)
+        if which == "sans":
+            return str(text).translate(_SANS_MAP)
+        if which == "sans_bold":
+            return str(text).translate(_SANS_BOLD_MAP)
+        if which == "italic":
+            return str(text).translate(_ITALIC_MAP)
+        if which == "small_caps":
+            return to_small_caps(text)
+        return str(text)
+    except Exception:
+        return str(text)
+
+def get_font_style() -> str:
+    cached = _cache_get("font_style", ttl=30)
+    if cached is not None:
+        return cached
+    if not mongodb_connected or settings_collection is None:
+        return "default"
+    try:
+        s = settings_collection.find_one({"key": "font_style"})
+        v = (s or {}).get("value") or "default"
+        if v not in FONT_STYLES:
+            v = "default"
+    except Exception:
+        v = "default"
+    return _cache_set("font_style", v)
+
+def set_font_style(key: str) -> bool:
+    key = (key or "default").strip().lower().replace("-", "_").replace(" ", "_")
+    aliases = {
+        "serifbold": "serif_bold", "serif_bold": "serif_bold",
+        "sansbold": "sans_bold", "sans_bold": "sans_bold",
+        "italicbold": "italic_bold", "italic_bold": "italic_bold",
+        "sansserif": "sans_serif", "sans_serif": "sans_serif",
+        "mono": "monospace", "mono_space": "monospace",
+    }
+    key = aliases.get(key, key)
+    if key not in FONT_STYLES:
+        return False
+    if not mongodb_connected or settings_collection is None:
+        return False
+    settings_collection.update_one(
+        {"key": "font_style"},
+        {"$set": {"value": key, "updated_at": datetime.utcnow()}},
+        upsert=True,
+    )
+    _FAST_CACHE.pop("font_style", None)
+    _FAST_CACHE_TS.pop("font_style", None)
+    _cache_set("font_style", key)
+    return True
+
+def get_button_font_style() -> str:
+    """Font applied to inline keyboard button labels."""
+    cached = _cache_get("button_font_style", ttl=30)
+    if cached is not None:
+        return cached
+    if not mongodb_connected or settings_collection is None:
+        return "default"
+    try:
+        s = settings_collection.find_one({"key": "button_font_style"})
+        v = (s or {}).get("value") or "default"
+        if v not in FONT_STYLES:
+            v = "default"
+    except Exception:
+        v = "default"
+    return _cache_set("button_font_style", v)
+
+def set_button_font_style(key: str) -> bool:
+    key = (key or "default").strip().lower().replace("-", "_").replace(" ", "_")
+    aliases = {
+        "serifbold": "serif_bold", "serif_bold": "serif_bold",
+        "sansbold": "sans_bold", "sans_bold": "sans_bold",
+        "italicbold": "italic_bold", "italic_bold": "italic_bold",
+        "sansserif": "sans_serif", "sans_serif": "sans_serif",
+        "mono": "monospace", "mono_space": "monospace",
+        "none": "default", "off": "default", "normal": "default",
+    }
+    key = aliases.get(key, key)
+    if key not in FONT_STYLES:
+        return False
+    if not mongodb_connected or settings_collection is None:
+        return False
+    settings_collection.update_one(
+        {"key": "button_font_style"},
+        {"$set": {"value": key, "updated_at": datetime.utcnow()}},
+        upsert=True,
+    )
+    _FAST_CACHE.pop("button_font_style", None)
+    _FAST_CACHE_TS.pop("button_font_style", None)
+    _cache_set("button_font_style", key)
+    return True
+
+def style_btn(text: str) -> str:
+    """Apply active /togglebuttonfont style to an inline button label.
+    Keeps leading/trailing emoji mostly intact by transforming letters/digits only.
+    """
+    if text is None:
+        return ""
+    raw = str(text)
+    key = get_button_font_style()
+    if key == "default":
+        return raw
+    info = FONT_STYLES.get(key) or FONT_STYLES["default"]
+    which = info.get("title", "bold_serif")
+    # Transform only alphanumeric runs so emoji / symbols stay
+    def _xf(m):
+        return _apply_font_map(m.group(0), which)
+    try:
+        return re.sub(r"[A-Za-z0-9]+", _xf, raw)
+    except Exception:
+        return _apply_font_map(raw, which)
+
 # ============ SETTINGS FUNCTIONS ============
 DEFAULT_SUBSCRIPTION_PLANS = {
     "weekly": {"days": 7, "price": 100, "max_movies": 60, "name": "Weekly Pass"},
@@ -2051,6 +2285,77 @@ def set_cart_enabled(enabled: bool):
     if not mongodb_connected or settings_collection is None:
         return
     settings_collection.update_one({"key": "cart_enabled"}, {"$set": {"value": enabled, "updated_at": datetime.utcnow()}}, upsert=True)
+    _FAST_CACHE.pop("cart_enabled", None)
+    _FAST_CACHE_TS.pop("cart_enabled", None)
+
+
+def get_wallet_enabled() -> bool:
+    """Global wallet feature switch (admin /togglewallet)."""
+    cached = _cache_get("wallet_enabled", ttl=30)
+    if cached is not None:
+        return cached
+    if not mongodb_connected or settings_collection is None:
+        return True
+    try:
+        setting = settings_collection.find_one({"key": "wallet_enabled"})
+        val = setting.get("value", True) if setting else True
+    except Exception:
+        val = True
+    return _cache_set("wallet_enabled", bool(val))
+
+
+def set_wallet_enabled(enabled: bool):
+    if not mongodb_connected or settings_collection is None:
+        return
+    settings_collection.update_one(
+        {"key": "wallet_enabled"},
+        {"$set": {"value": bool(enabled), "updated_at": datetime.utcnow()}},
+        upsert=True,
+    )
+    _FAST_CACHE.pop("wallet_enabled", None)
+    _FAST_CACHE_TS.pop("wallet_enabled", None)
+    _cache_set("wallet_enabled", bool(enabled))
+
+
+def is_wallet_topup_payment(reference=None, pending=None, payment_record=None) -> bool:
+    """Strict wallet-topup detection so movie M-Pesa never credits the wallet.
+
+    Rules:
+    - reference starts with wtop_ → wallet top-up
+    - movie_token / series_token / cart / subscription / ban unlock → NEVER wallet
+    - else type/is_wallet_topup flags → wallet
+    """
+    ref = str(reference or "")
+    if pending and not ref:
+        ref = str(pending.get("reference") or pending.get("payhero_ref") or "")
+    if payment_record and not ref:
+        ref = str(payment_record.get("reference") or "")
+    if ref.startswith("wtop_"):
+        return True
+
+    def _has_content(doc):
+        if not doc:
+            return False
+        if doc.get("movie_token") or doc.get("series_token"):
+            return True
+        if doc.get("cart_tokens") or doc.get("is_cart"):
+            return True
+        if doc.get("is_subscription") or doc.get("plan") or doc.get("type") == "subscription":
+            return True
+        if doc.get("is_ban_unlock"):
+            return True
+        return False
+
+    if _has_content(pending) or _has_content(payment_record):
+        return False
+
+    for doc in (pending, payment_record):
+        if not doc:
+            continue
+        if doc.get("type") == "wallet_topup" or doc.get("is_wallet_topup") is True:
+            return True
+    return False
+
 
 def get_getbot_enabled():
     cached = _cache_get("getbot_enabled", ttl=30)
@@ -2091,6 +2396,91 @@ def clear_pending_payment_tracker(user_id: int):
         logger.info(f"Cleared pending payment tracker for user {user_id}")
     except Exception as e:
         logger.error(f"Error clearing pending payment tracker: {e}")
+
+
+def clear_user_all_pending(user_id: int, context=None) -> dict:
+    """Cancel all pending payment / phone / wallet operations for a user.
+    Used by /cancel (self) and /canceluseractions (admin).
+    """
+    cleared = {
+        "pending_payhero": 0,
+        "pending_stk": 0,
+        "payments_pending": 0,
+        "tracker": False,
+        "user_data_keys": [],
+    }
+    try:
+        if pending_payhero_collection is not None:
+            r = pending_payhero_collection.update_many(
+                {"user_id": user_id, "status": {"$in": ["awaiting_phone", "stk_sent", "pending"]}},
+                {"$set": {"status": "cancelled", "cancelled_at": datetime.utcnow()}},
+            )
+            cleared["pending_payhero"] = getattr(r, "modified_count", 0) or 0
+    except Exception as e:
+        logger.error(f"clear_user_all_pending payhero: {e}")
+    try:
+        if pending_stk_collection is not None:
+            r = pending_stk_collection.update_many(
+                {"user_id": user_id, "status": {"$in": ["awaiting_phone", "stk_sent", "pending"]}},
+                {"$set": {"status": "cancelled", "cancelled_at": datetime.utcnow()}},
+            )
+            cleared["pending_stk"] = getattr(r, "modified_count", 0) or 0
+    except Exception as e:
+        logger.error(f"clear_user_all_pending stk: {e}")
+    try:
+        if payments_collection is not None:
+            r = payments_collection.update_many(
+                {"user_id": user_id, "status": {"$in": ["pending", "awaiting_phone", "stk_sent"]}},
+                {"$set": {"status": "cancelled", "cancelled_at": datetime.utcnow(), "updated_at": datetime.utcnow()}},
+            )
+            cleared["payments_pending"] = getattr(r, "modified_count", 0) or 0
+    except Exception as e:
+        logger.error(f"clear_user_all_pending payments: {e}")
+    try:
+        clear_pending_payment_tracker(user_id)
+        cleared["tracker"] = True
+    except Exception:
+        pass
+    if context is not None and getattr(context, "user_data", None) is not None:
+        for key in list(context.user_data.keys()):
+            if key.startswith("awaiting_") or key in (
+                "phone_input_handled", "king3_token", "pending_reply_to",
+                "force_join_pending",
+            ):
+                try:
+                    context.user_data.pop(key, None)
+                    cleared["user_data_keys"].append(key)
+                except Exception:
+                    pass
+    return cleared
+
+
+def user_has_blocking_operation(user_id: int, context=None) -> tuple:
+    """Return (True, reason) if user is mid phone-entry / wallet top-up / STK."""
+    if context is not None and getattr(context, "user_data", None):
+        if context.user_data.get("awaiting_phone"):
+            return True, "awaiting_phone"
+        if context.user_data.get("awaiting_wallet_topup"):
+            return True, "awaiting_wallet_topup"
+        if context.user_data.get("awaiting_king3_parts"):
+            return True, "awaiting_king3_parts"
+    try:
+        if pending_payhero_collection is not None:
+            p = pending_payhero_collection.find_one(
+                {"user_id": user_id, "status": {"$in": ["awaiting_phone", "stk_sent"]}}
+            )
+            if p:
+                return True, p.get("status") or "pending_payment"
+        if pending_stk_collection is not None:
+            p = pending_stk_collection.find_one(
+                {"user_id": user_id, "status": {"$in": ["awaiting_phone", "stk_sent"]}}
+            )
+            if p:
+                return True, p.get("status") or "pending_payment"
+    except Exception:
+        pass
+    return False, ""
+
 
 def get_pending_payment_count(user_id: int) -> int:
     if pending_payment_tracker is None:
@@ -2189,29 +2579,49 @@ Click below to continue with your {PAYMENT_PROMPT_NAME}:"""
     except Exception as e:
         logger.error(f"Error sending payment failure warning: {e}")
 
-def build_payment_keyboard(auth_url, ref, price, user_id, plans, include_subs=True):
+def build_payment_keyboard(auth_url, ref, price, user_id, plans, include_subs=True, movie_token=None, show_cart=True):
     keyboard = []
-    keyboard.append([InlineKeyboardButton("ᴘᴀʏ ᴡɪᴛʜ ᴍ-ᴘᴇꜱᴀ 📱", callback_data=f"stk_{ref}_{price}")])
+    try:
+        bal = get_wallet_balance(user_id)
+    except Exception:
+        bal = 0
+    # Wallet only when feature is ON — movie M-Pesa is always separate
+    if get_wallet_enabled():
+        keyboard.append([InlineKeyboardButton(style_btn(f"💳 Pay with Wallet ({bal} KES)"), callback_data=f"pay_wallet_{ref}_{price}")])
+    keyboard.append([InlineKeyboardButton(style_btn("📱 Pay with M-Pesa"), callback_data=f"stk_{ref}_{price}")])
     if get_card_payment_setting():
-        keyboard.append([InlineKeyboardButton("ᴘᴀʏ ᴡɪᴛʜ ᴄᴀʀᴅ 💳", url=auth_url or "https://paystack.com/pay")])
+        keyboard.append([InlineKeyboardButton(style_btn("💳 Pay with Card"), url=auth_url or "https://paystack.com/pay")])
+    # Cart row: pair Add to Cart + Cart (2 per row); long pay buttons stay full width
+    if show_cart and get_cart_enabled():
+        try:
+            cart_n = len(get_user_cart(user_id))
+        except Exception:
+            cart_n = 0
+        if movie_token:
+            keyboard.append([
+                InlineKeyboardButton(style_btn("🎥 Add to Cart"), callback_data=f"cart_add_{movie_token}"),
+                InlineKeyboardButton(style_btn(f"🛒 Cart ({cart_n})"), callback_data="cart_view"),
+            ])
+        else:
+            keyboard.append([InlineKeyboardButton(style_btn(f"🛒 Cart ({cart_n})"), callback_data="cart_view")])
     if include_subs and get_subscription_enabled():
         keyboard.append([
-            InlineKeyboardButton(f"ᴡᴇᴇᴋʟʏ ({plans['weekly']['price']} KES)", callback_data=f"sub_weekly_{user_id}"),
-            InlineKeyboardButton(f"2-ᴡᴇᴇᴋ ({plans['2week']['price']} KES)", callback_data=f"sub_2week_{user_id}"),
+            InlineKeyboardButton(style_btn(f"WEEKLY ({plans['weekly']['price']} KES)"), callback_data=f"sub_weekly_{user_id}"),
+            InlineKeyboardButton(style_btn(f"2-WEEK ({plans['2week']['price']} KES)"), callback_data=f"sub_2week_{user_id}"),
         ])
         keyboard.append([
-            InlineKeyboardButton(f"3-ᴡᴇᴇᴋ ({plans['3week']['price']} KES)", callback_data=f"sub_3week_{user_id}"),
-            InlineKeyboardButton(f"ᴍᴏɴᴛʜʟʏ ({plans['monthly']['price']} KES)", callback_data=f"sub_monthly_{user_id}"),
+            InlineKeyboardButton(style_btn(f"3-WEEK ({plans['3week']['price']} KES)"), callback_data=f"sub_3week_{user_id}"),
+            InlineKeyboardButton(style_btn(f"MONTHLY ({plans['monthly']['price']} KES)"), callback_data=f"sub_monthly_{user_id}"),
         ])
         if get_premium_button_enabled():
-            keyboard.append([InlineKeyboardButton("ᴡᴀɴᴛ ᴛᴏ ʙᴇ ᴘʀᴇᴍɪᴜᴍ ᴜꜱᴇʀ? 🌟", callback_data="request_prem")])
+            keyboard.append([InlineKeyboardButton(style_btn("WANT TO BE PREMIUM USER? 🌟"), callback_data="request_prem")])
     tail = []
     if ADDITIONAL_CHANNELS:
-        tail.append(InlineKeyboardButton("➕ ᴀᴅᴅ ꜰʀᴏᴍ ᴄʜᴀɴɴᴇʟ", callback_data="visit_channels"))
-    tail.append(InlineKeyboardButton("ᴘᴀʏᴍᴇɴᴛ ʜᴇʟᴘ ❓", callback_data="help_payment"))
+        tail.append(InlineKeyboardButton(style_btn("➕ ADD FROM CHANNEL"), callback_data="visit_channels"))
+    tail.append(InlineKeyboardButton(style_btn("PAYMENT HELP ❓"), callback_data="help_payment"))
     for i in range(0, len(tail), 2):
         keyboard.append(tail[i:i+2])
-    keyboard.append([InlineKeyboardButton("ʙᴀᴄᴋ ◀️", callback_data="back")])
+    keyboard.append([InlineKeyboardButton(style_btn("BACK ◀️"), callback_data="back")])
     return InlineKeyboardMarkup(keyboard)
 
 def get_default_price():
@@ -2252,8 +2662,12 @@ def init_db():
         ("payhero_channel_id", PAYHERO_CHANNEL_ID),
         ("display_mode", "button2"),
         ("cart_enabled", True),
+        ("wallet_enabled", True),
         ("genre_buttons_enabled", True),
         ("default_menu_style", DEFAULT_MENU_STYLE),
+        ("home_style", "modern"),
+        ("font_style", "default"),
+        ("button_font_style", "default"),
         ("bot_initial_price", BOT_INITIAL_PRICE),
         ("bot_monthly_price", BOT_MONTHLY_PRICE),
     ]
@@ -2847,108 +3261,179 @@ def _makamesco_safe_remarks(text: str, limit: int = 12) -> str:
 
 def initiate_makamesco_stk_push(phone: str, amount: int, external_reference: str, callback_url: str = None, customer_name: str = ""):
     """Initiate STK Push via Makamesco / Nexus Pay.
-    Tries several common payload shapes so prompt always fires when credentials are valid.
+    Tries 254 + 07 phone formats, multiple auth headers, and common endpoints.
+    Keeps account_reference short (M-Pesa limit ~12–20 chars).
     """
     if not MAKAMESCO_SECRET_KEY:
-        return None, "Makamesco API key not configured. Set MAKAMESCO_SECRET_KEY."
+        return None, "Makamesco API key not configured. Set MAKAMESCO_SECRET_KEY in .env"
     formatted_phone = format_phone_number(phone)
     if not formatted_phone:
         return None, "Invalid phone number. Use: 07XX XXX XXX or 2547XX XXX XXX"
-    display_phone = "0" + formatted_phone[3:]
-    cb_url = callback_url or MAKAMESCO_CALLBACK_URL or (f"{WEBHOOK_URL.rstrip('/')}/makamesco-callback" if WEBHOOK_URL else "")
+    display_phone = "0" + formatted_phone[3:]  # 07XXXXXXXX
+    try:
+        amt = int(amount)
+    except Exception:
+        amt = 0
+    if amt < 1:
+        return None, "Amount must be at least 1 KES"
+    # Short reference — many gateways reject long refs (Daraja ~12)
+    short_ref = re.sub(r'[^A-Za-z0-9]', '', str(external_reference or secrets.token_hex(4)))[:12] or secrets.token_hex(4)[:12]
+    remarks = _makamesco_safe_remarks(customer_name or "Movie", limit=12)
+    cb_url = (callback_url or MAKAMESCO_CALLBACK_URL or "").strip()
+    if not cb_url and WEBHOOK_URL:
+        cb_url = f"{WEBHOOK_URL.rstrip('/')}/makamesco-callback"
+    base = (MAKAMESCO_BASE_URL or "https://makamescopay.com").rstrip("/")
     headers_variants = [
         {"X-API-Key": MAKAMESCO_SECRET_KEY, "Content-Type": "application/json", "Accept": "application/json"},
         {"Authorization": f"Bearer {MAKAMESCO_SECRET_KEY}", "Content-Type": "application/json", "Accept": "application/json"},
+        {"Authorization": MAKAMESCO_SECRET_KEY, "Content-Type": "application/json", "Accept": "application/json"},
         {"x-api-key": MAKAMESCO_SECRET_KEY, "Content-Type": "application/json", "Accept": "application/json"},
+        {"api-key": MAKAMESCO_SECRET_KEY, "Content-Type": "application/json", "Accept": "application/json"},
     ]
-    payloads = [
-        {
-            "phone": formatted_phone,
-            "amount": int(amount),
-            "reference": external_reference[:50],
-            "description": _makamesco_safe_remarks(customer_name or "Payment"),
-            "callback_url": cb_url,
-        },
-        {
-            "phoneNumber": formatted_phone,
-            "amount": int(amount),
-            "accountReference": external_reference[:50],
-            "transactionDesc": _makamesco_safe_remarks(customer_name or "Payment"),
-            "callbackUrl": cb_url,
-        },
-        {
-            "phone": formatted_phone,
-            "amount": str(int(amount)),
-            "external_reference": external_reference[:50],
-            "account_reference": external_reference[:50],
-            "description": _makamesco_safe_remarks(customer_name or "Payment"),
-        },
-    ]
+    # Try both 254… and 07… — some gateways only accept one form
+    phone_variants = [formatted_phone, display_phone]
+    if formatted_phone.startswith("254") and formatted_phone not in phone_variants:
+        phone_variants.append(formatted_phone)
     endpoints = [
-        f"{MAKAMESCO_BASE_URL.rstrip('/')}/api/payments/stkpush",
-        f"{MAKAMESCO_BASE_URL.rstrip('/')}/api/v1/payments/stkpush",
-        f"{MAKAMESCO_BASE_URL.rstrip('/')}/api/stkpush",
-        f"{MAKAMESCO_BASE_URL.rstrip('/')}/api/mpesa/stkpush",
+        f"{base}/api/payments/stkpush",
+        f"{base}/api/v1/payments/stkpush",
+        f"{base}/api/v1/stkpush",
+        f"{base}/api/stkpush",
+        f"{base}/api/mpesa/stkpush",
+        f"{base}/api/v2/stkpush",
+        f"{base}/stkpush",
     ]
-    last_error = "STK request failed"
+    last_error = "STK request failed — no M-Pesa prompt was sent"
+    seen = set()
     for endpoint in endpoints:
         for headers in headers_variants:
-            for payload in payloads:
-                try:
-                    res = requests.post(endpoint, json=payload, headers=headers, timeout=25)
-                    data = {}
+            for ph in phone_variants:
+                payloads = [
+                    {
+                        "phone": ph,
+                        "amount": amt,
+                        "reference": short_ref,
+                        "account_reference": short_ref,
+                        "description": remarks,
+                        "callback_url": cb_url,
+                    },
+                    {
+                        "phoneNumber": ph,
+                        "phone_number": ph,
+                        "amount": amt,
+                        "accountReference": short_ref,
+                        "transactionDesc": remarks,
+                        "callbackUrl": cb_url,
+                    },
+                    {
+                        "msisdn": ph,
+                        "phone": ph,
+                        "amount": amt,
+                        "external_reference": short_ref,
+                        "account_reference": short_ref,
+                        "description": remarks,
+                        "callback_url": cb_url,
+                    },
+                ]
+                for payload in payloads:
+                    # Skip exact duplicate attempts
+                    sig = (endpoint, headers.get("X-API-Key") or headers.get("Authorization") or headers.get("x-api-key") or headers.get("api-key"), ph, tuple(sorted(payload.keys())))
+                    if sig in seen:
+                        continue
+                    seen.add(sig)
                     try:
-                        data = res.json() if res.content else {}
-                    except Exception:
-                        data = {"raw": (res.text or "")[:300]}
-                    logger.info(f"Makamesco STK [{res.status_code}] {endpoint}: {data}")
-                    ok = res.status_code in (200, 201, 202)
-                    body_ok = (
-                        data.get("success") is True
-                        or str(data.get("status", "")).lower() in ("success", "pending", "queued", "ok", "processing")
-                        or data.get("checkout_request_id")
-                        or data.get("CheckoutRequestID")
-                        or data.get("checkoutRequestId")
-                        or data.get("MerchantRequestID")
-                        or data.get("id")
-                        or (isinstance(data.get("data"), dict) and (
-                            data["data"].get("checkout_request_id")
-                            or data["data"].get("CheckoutRequestID")
-                            or data["data"].get("id")
-                        ))
-                    )
-                    logger.info(f"Makamesco STK [{res.status_code}] {endpoint} body={str(data)[:400]}")
-                    if ok and (body_ok or res.status_code in (200, 201)):
-                        nested = data.get("data") if isinstance(data.get("data"), dict) else {}
-                        checkout_id = (
-                            data.get("checkout_request_id") or data.get("CheckoutRequestID")
-                            or data.get("checkoutRequestId") or nested.get("checkout_request_id")
-                            or nested.get("CheckoutRequestID") or nested.get("id") or data.get("id") or ""
+                        res = requests.post(endpoint, json=payload, headers=headers, timeout=28)
+                        data = {}
+                        try:
+                            data = res.json() if res.content else {}
+                        except Exception:
+                            data = {"raw": (res.text or "")[:400]}
+                        logger.info(f"Makamesco STK [{res.status_code}] {endpoint} phone={ph} body={str(data)[:500]}")
+                        # Hard auth/config failures — stop early with clear message
+                        if res.status_code in (401, 403):
+                            last_error = (
+                                data.get("message") or data.get("error") or data.get("detail")
+                                or "Makamesco auth failed (401/403). Check MAKAMESCO_SECRET_KEY."
+                            )
+                            return None, str(last_error)
+                        if res.status_code == 404:
+                            last_error = f"Endpoint not found: {endpoint}"
+                            break  # try next endpoint
+                        body_ok = (
+                            data.get("success") is True
+                            or str(data.get("status", "")).lower() in ("success", "pending", "queued", "ok", "processing", "initiated")
+                            or data.get("checkout_request_id")
+                            or data.get("CheckoutRequestID")
+                            or data.get("checkoutRequestId")
+                            or data.get("MerchantRequestID")
+                            or data.get("merchantRequestId")
+                            or data.get("id")
+                            or data.get("transaction_id")
+                            or (isinstance(data.get("data"), dict) and (
+                                data["data"].get("checkout_request_id")
+                                or data["data"].get("CheckoutRequestID")
+                                or data["data"].get("id")
+                                or data["data"].get("transactionId")
+                            ))
                         )
-                        logger.info(f"Makamesco STK SUCCESS checkout={checkout_id} phone={formatted_phone} amount={amount}")
-                        return {
-                            "reference": external_reference,
-                            "checkout_request_id": str(checkout_id),
-                            "status": data.get("status", "pending"),
-                            "phone": formatted_phone,
-                            "display_phone": display_phone,
-                            "amount": amount,
-                            "provider": "makamesco",
-                            "raw": data,
-                        }, None
-                    last_error = (
-                        data.get("message") or data.get("error") or data.get("detail")
-                        or (data.get("data") if isinstance(data.get("data"), str) else None)
-                        or f"STK failed ({res.status_code})"
-                    )
-                    logger.warning(f"Makamesco STK attempt failed: {last_error}")
-                except requests.exceptions.Timeout:
-                    last_error = "Payment request timed out. Please try again."
-                    logger.error("Makamesco STK timed out")
-                except Exception as e:
-                    last_error = str(e)
-                    logger.error(f"Makamesco STK error: {e}")
-    return None, last_error
+                        # Some APIs return 200 with success:false
+                        explicit_fail = (
+                            data.get("success") is False
+                            or str(data.get("status", "")).lower() in ("failed", "error", "fail")
+                        )
+                        if explicit_fail and res.status_code in (200, 201, 202):
+                            last_error = (
+                                data.get("message") or data.get("error") or data.get("detail")
+                                or (data.get("data") if isinstance(data.get("data"), str) else None)
+                                or "STK rejected by gateway"
+                            )
+                            logger.warning(f"Makamesco explicit fail: {last_error}")
+                            continue
+                        if res.status_code in (200, 201, 202) and (body_ok or not explicit_fail):
+                            nested = data.get("data") if isinstance(data.get("data"), dict) else {}
+                            checkout_id = (
+                                data.get("checkout_request_id") or data.get("CheckoutRequestID")
+                                or data.get("checkoutRequestId") or nested.get("checkout_request_id")
+                                or nested.get("CheckoutRequestID") or nested.get("id")
+                                or nested.get("transactionId") or data.get("id")
+                                or data.get("transaction_id") or ""
+                            )
+                            # If body has clear error message despite 200, treat as fail
+                            msg_l = str(data.get("message") or data.get("error") or "").lower()
+                            if any(x in msg_l for x in ("invalid phone", "insufficient", "failed", "not found", "unauthorized")):
+                                last_error = data.get("message") or data.get("error") or last_error
+                                continue
+                            logger.info(f"Makamesco STK SUCCESS checkout={checkout_id} phone={ph} amount={amt} ref={short_ref}")
+                            return {
+                                "reference": external_reference,
+                                "short_reference": short_ref,
+                                "checkout_request_id": str(checkout_id),
+                                "status": data.get("status", "pending"),
+                                "phone": formatted_phone,
+                                "display_phone": display_phone,
+                                "amount": amt,
+                                "provider": "makamesco",
+                                "raw": data,
+                            }, None
+                        last_error = (
+                            data.get("message") or data.get("error") or data.get("detail")
+                            or (data.get("data") if isinstance(data.get("data"), str) else None)
+                            or f"STK failed ({res.status_code})"
+                        )
+                        logger.warning(f"Makamesco STK attempt failed: {last_error}")
+                    except requests.exceptions.Timeout:
+                        last_error = "Payment request timed out. Please try again."
+                        logger.error("Makamesco STK timed out")
+                    except Exception as e:
+                        last_error = str(e)
+                        logger.error(f"Makamesco STK error: {e}")
+    # Friendly user-facing message
+    err = str(last_error or "STK failed")
+    if "auth" in err.lower() or "401" in err or "403" in err:
+        return None, f"{err} — admin: check MAKAMESCO_SECRET_KEY / account balance."
+    if "timeout" in err.lower():
+        return None, "Payment gateway timed out. Try again in a few seconds."
+    return None, f"{err}. No M-Pesa prompt was sent — try another number or /cancel then retry."
 
 # ============ PAYHERO API ============
 def get_payhero_auth_headers():
@@ -3585,6 +4070,121 @@ async def auto_deliver_cart(user_id: int, cart_items: list, context: ContextType
         logger.error(f"❌ CART: Final message failed: {e}")
         return False
 
+# ============ WALLET SYSTEM ============
+WALLET_MIN_TOPUP = 10
+
+def get_wallet_balance(user_id: int) -> int:
+    """Return user's wallet balance in KES (integer)."""
+    if not mongodb_connected or users_collection is None:
+        return 0
+    try:
+        u = users_collection.find_one({"user_id": int(user_id)}, {"wallet_balance": 1})
+        if not u:
+            return 0
+        return max(0, int(u.get("wallet_balance") or 0))
+    except Exception:
+        return 0
+
+def add_wallet_balance(user_id: int, amount: int, reason: str = "topup", ref: str = None) -> int:
+    """Credit wallet. Returns new balance."""
+    amount = int(amount or 0)
+    if amount <= 0 or users_collection is None:
+        return get_wallet_balance(user_id)
+    try:
+        users_collection.update_one(
+            {"user_id": int(user_id)},
+            {
+                "$inc": {"wallet_balance": amount},
+                "$push": {
+                    "wallet_history": {
+                        "$each": [{"type": "credit", "amount": amount, "reason": reason, "ref": ref, "at": datetime.utcnow()}],
+                        "$slice": -50,
+                    }
+                },
+                "$set": {"updated_at": datetime.utcnow()},
+            },
+            upsert=True,
+        )
+        return get_wallet_balance(user_id)
+    except Exception as e:
+        logger.error(f"add_wallet_balance: {e}")
+        return get_wallet_balance(user_id)
+
+
+def reconcile_uncradited_wallet_topups(user_id: int) -> int:
+    """Credit successful wtop_ payments that never applied. Returns total credited."""
+    if payments_collection is None or users_collection is None:
+        return 0
+    total_added = 0
+    try:
+        u = users_collection.find_one({"user_id": int(user_id)}, {"wallet_history": 1}) or {}
+        already = set()
+        for h in (u.get("wallet_history") or []):
+            if h.get("ref"):
+                already.add(str(h["ref"]))
+        q = {
+            "user_id": int(user_id),
+            "status": "success",
+            "$or": [
+                {"reference": {"$regex": r"^wtop_"}},
+                {"is_wallet_topup": True},
+                {"type": "wallet_topup"},
+            ],
+        }
+        for pay in payments_collection.find(q):
+            ref = str(pay.get("reference") or "")
+            if not ref or ref in already:
+                continue
+            if pay.get("wallet_credited"):
+                continue
+            try:
+                top_amt = int(pay.get("amount") or 0)
+            except Exception:
+                top_amt = 0
+            if top_amt <= 0:
+                continue
+            _pay, credit, bonus = wallet_topup_credit(top_amt)
+            add_wallet_balance(user_id, credit, reason="topup_reconcile", ref=ref)
+            payments_collection.update_one(
+                {"_id": pay["_id"]},
+                {"$set": {"wallet_credited": True, "credited": credit, "bonus": bonus}},
+            )
+            total_added += credit
+            logger.info(f"Reconciled wallet topup user={user_id} ref={ref} credit={credit}")
+    except Exception as e:
+        logger.error(f"reconcile_uncradited_wallet_topups: {e}")
+    return total_added
+
+
+def deduct_wallet_balance(user_id: int, amount: int, reason: str = "purchase", ref: str = None) -> bool:
+    """Debit wallet if enough balance. Returns True on success."""
+    amount = int(amount or 0)
+    if amount <= 0:
+        return True
+    if users_collection is None:
+        return False
+    try:
+        bal = get_wallet_balance(user_id)
+        if bal < amount:
+            return False
+        res = users_collection.update_one(
+            {"user_id": int(user_id), "wallet_balance": {"$gte": amount}},
+            {
+                "$inc": {"wallet_balance": -amount},
+                "$push": {
+                    "wallet_history": {
+                        "$each": [{"type": "debit", "amount": amount, "reason": reason, "ref": ref, "at": datetime.utcnow()}],
+                        "$slice": -50,
+                    }
+                },
+                "$set": {"updated_at": datetime.utcnow()},
+            },
+        )
+        return res.modified_count > 0
+    except Exception as e:
+        logger.error(f"deduct_wallet_balance: {e}")
+        return False
+
 # ============ CART SYSTEM ============
 def get_user_cart(user_id: int) -> list:
     if not mongodb_connected or cart_collection is None:
@@ -3902,54 +4502,55 @@ def format_payment_guide(price: int, plans: dict = None) -> str:
 ✅ Instant auto-delivery
 
 """
-    guide = f"""💰 <b>Payment Options</b> 💰
+    guide = f"""$ <b>Payment Options</b>
 
-🎬 <b>Single Movie Purchase</b>
+🎥 <b>Single Movie</b>
 ➡️ Price: <b>{price} KES</b>
-➡️ Instant delivery after payment
-➡️ One-time access
+➡️ Instant delivery · one-time access
 
 {sub_section}💳 <b>How to Pay:</b>
 
-{card_section}2️⃣ <b>M-Pesa</b>
-   ➡️ Click "Pay with M-Pesa"
-   ➡️ Enter your M-Pesa number
-   ➡️ Approve M-Pesa prompt on your phone
-   ➡️ Movie delivered instantly
+{card_section}1️⃣ <b>Wallet</b>
+   ➡️ Tap Pay with Wallet
+   ➡️ $ Top up from 100 KES → <b>20% bonus</b>
 
-🚀 Your movie is delivered <b>automatically</b> after payment confirmation!
+2️⃣ <b>M-Pesa</b>
+   ➡️ Tap Pay with M-Pesa
+   ➡️ Send number · enter PIN
+   ➡️ Movie delivers after confirmation
 
 ❓ Need help? Contact admin"""
     return guide
 
 def format_phone_number(phone: str) -> str:
+    """Normalize Kenyan MSISDN to 2547XXXXXXXX / 2541XXXXXXXX.
+    Accepts spaces, dashes, +254, 07xx, 01xx, bare 7xxxxxxxx.
+    More permissive so valid Safaricom/Airtel numbers are not rejected.
+    """
     if not phone:
         return None
-    phone = phone.strip()
+    phone = str(phone).strip()
     if phone.startswith('+'):
         phone = phone[1:]
     digits = _PHONE_DIGITS_RE.sub('', phone)
+    while digits.startswith('00'):
+        digits = digits[1:]
+    if len(digits) == 13 and digits.startswith('2540'):
+        digits = "254" + digits[4:]
     if len(digits) == 12 and digits.startswith('254'):
         prefix = digits[3:5]
         if prefix in _VALID_KE_PREFIXES:
             return digits
+        # Accept 2547 / 2541 family even if prefix table lags new ranges
+        if digits[3] in ('7', '1'):
+            return digits
         return None
     if len(digits) == 10 and digits.startswith('0'):
-        prefix = digits[1:3]
-        if prefix in _VALID_KE_PREFIXES:
+        if digits[1] in ('7', '1') or digits[1:3] in _VALID_KE_PREFIXES:
             return "254" + digits[1:]
         return None
-    if len(digits) == 9:
-        prefix = digits[0:2]
-        if prefix in _VALID_KE_PREFIXES:
-            return "254" + digits
-        return None
-    if len(digits) == 13 and digits.startswith('2540'):
-        corrected = "254" + digits[4:]
-        prefix = corrected[3:5]
-        if prefix in _VALID_KE_PREFIXES:
-            return corrected
-        return None
+    if len(digits) == 9 and digits[0] in ('7', '1'):
+        return "254" + digits
     return None
 
 def is_valid_phone(phone: str) -> bool:
@@ -4147,17 +4748,20 @@ async def show_cart_page(update: Update, context: ContextTypes.DEFAULT_TYPE):
         # Use index-based callback to never exceed 64 bytes
         btn_text = f"➖ Remove: {(item.get('title') or 'Item')[:28]}"
         keyboard.append([InlineKeyboardButton(btn_text, callback_data=f"crm_{idx}")])
-    keyboard.append([InlineKeyboardButton(f"➖ Clear Cart", callback_data="cart_clear")])
+    keyboard.append([InlineKeyboardButton("➖ Clear Cart", callback_data="cart_clear")])
     if discounted_total > 0:
-        keyboard.append([InlineKeyboardButton(f"📱 ᴘᴀʏ ᴡɪᴛʜ ᴍ-ᴘᴇꜱᴀ ({discounted_total} KES)", callback_data="cart_checkout")])
+        try:
+            _wbal = get_wallet_balance(user_id)
+        except Exception:
+            _wbal = 0
+        keyboard.append([InlineKeyboardButton(f"💳 Pay with Wallet ({_wbal} KES)", callback_data="cart_checkout")])
+        keyboard.append([InlineKeyboardButton(f"📱 Pay with M-Pesa ({discounted_total} KES)", callback_data="cart_checkout")])
     keyboard.append([
-        InlineKeyboardButton("View Cart & Pay", callback_data="cart_view"),
         InlineKeyboardButton("Continue Shopping", callback_data="watch_all_movies_0"),
+        InlineKeyboardButton("🏠 Home", callback_data="go_home"),
     ])
-    keyboard.append([InlineKeyboardButton(f"🎬 ʙʀᴏᴡꜱᴇ ᴍᴏʀᴇ", callback_data="watch_all_movies_0")])
-    keyboard.append([InlineKeyboardButton(f"🔊 ᴍᴏʀᴇ ᴍᴏᴠɪᴇꜱ", callback_data="more_movies")])
-    keyboard.append([InlineKeyboardButton(f"🏠 ʜᴏᴍᴇ", callback_data="go_home")])
-    keyboard.append([InlineKeyboardButton(f"◀ ʙᴀᴄᴋ", callback_data="back")])
+    keyboard.append([InlineKeyboardButton("🎥 Browse more", callback_data="watch_all_movies_0")])
+    keyboard.append([InlineKeyboardButton("◀ Back", callback_data="back")])
     if ADDITIONAL_CHANNELS:
         keyboard.append([InlineKeyboardButton(f"➕ ᴀᴅᴅ ꜰʀᴏᴍ ᴄʜᴀɴɴᴇʟ", callback_data="visit_channels")])
     # Store tokens by index for crm_ callbacks
@@ -4483,13 +5087,16 @@ def short_btn_label(index: int, title: str, max_len: int = 28) -> str:
 
 
 
-# ---- Rotating arrow / bullet styles for channel posts (dashboard sends) ----
+# ---- Rotating arrow / bullet styles for channel posts (auto-change each album) ----
 CHANNEL_ARROW_STYLES = [
     "⇒", "➔", "➧", "➨", "➯", "➮", "➭", "➫", "➺", "➻", "➾", "➩", "➤", "➣", "➜", "➙", "➛",
-    "☛", "➤", "◆", "◇", "◈", "◉", "●", "◆", "✦", "✧", "✯", "❖",
-    "⬥", "⬧", "◊", "☑", "✒", "❥",
+    "☛", "➤", "◆", "◇", "◈", "◉", "✦", "✧", "✯", "❖", "⬥", "⬧", "◊", "❥",
 ]
+CHANNEL_BULLET_STYLES = ["●", "◆", "◇", "◈", "◉", "✦", "✧", "❖", "⬥", "▪", "▫", "■", "□"]
+CHANNEL_TAP_STYLES = ["👇", "👉", "➤", "➔", "➨", "✦", "●"]
 _arrow_idx = {"n": 0}
+_bullet_idx = {"n": 0}
+_tap_idx = {"n": 0}
 
 def next_channel_arrow() -> str:
     """One arrow style per album/post — advances only when a new album starts."""
@@ -4501,12 +5108,28 @@ def next_channel_arrow() -> str:
     except Exception:
         return "⇒"
 
+def next_channel_bullet() -> str:
+    styles = CHANNEL_BULLET_STYLES
+    try:
+        i = int(_bullet_idx.get("n", 0)) % len(styles)
+        _bullet_idx["n"] = i + 1
+        return styles[i]
+    except Exception:
+        return "●"
+
+def next_channel_tap() -> str:
+    styles = CHANNEL_TAP_STYLES
+    try:
+        i = int(_tap_idx.get("n", 0)) % len(styles)
+        _tap_idx["n"] = i + 1
+        return styles[i]
+    except Exception:
+        return "👇"
+
 def decorate_title_list(titles: list, arrow: str = None) -> str:
-    """Prefix every title in THIS album with the SAME arrow (no mix inside one post)."""
+    """Clean numbered list: 1. Title / 2. Title ... (matches channel style)"""
     if not titles:
         return ""
-    # One style for the whole album
-    a = arrow if arrow is not None else next_channel_arrow()
     lines = []
     for t in titles:
         title = str(t).strip()
@@ -4516,7 +5139,7 @@ def decorate_title_list(titles: list, arrow: str = None) -> str:
         while title and title[0] in "⇒➔➧➨➯➮➭➫➺➻➾➩➤➣➜➙➛☛◆◇◈◉●✦✧✯❖⬥⬧◊☑✒❥➠":
             title = title[1:].lstrip()
         title = re.sub(r"^\d+[\).\-:]\s*", "", title)
-        lines.append(f"{a} {len(lines)+1}. {title}")
+        lines.append(f"{len(lines)+1}. {title}")
     return "\n".join(lines)
 
 
@@ -4551,24 +5174,46 @@ def dedupe_movie_items(items: list, title_key_candidates=("button_title", "title
     return out
 
 
-def build_album_caption(movies: list) -> str:
-    """Fuller titles — ONE arrow style for the whole album. Keep under 1024."""
+def build_album_caption(movies: list, price_per: int = None, get_all_price: int = None) -> str:
+    """Channel-style album caption:
+    ⇒ 1. Full title
+    ⇒ 2. Full title
+    ● One movie 10KES
+    👇 Tap a movie to get it
+    Serif bold titles for price lines; italic body hint. Full titles (not mid-word cut).
+    """
     if not movies:
-        return "Tap a number below"
-    arrow = next_channel_arrow()  # one style for this album only
+        return style_sub("Tap a movie to get it or Get all once")
+    arrow = next_channel_arrow()
     lines = []
     for m in movies:
-        raw = (m.get("title") or "Movie").strip()
+        raw = (m.get("title") or m.get("button_title") or "Movie").strip()
         title = re.sub(r"\s+", " ", raw)
         title = re.sub(r"^\d+[\).\-:]\s*", "", title)
-        if len(title) > 48:
-            title = title[:47].rstrip() + "…"
+        # Keep full title; only trim if hard limit forces it later
+        if len(title) > 80:
+            # cut at last space before 80
+            cut = title[:80]
+            if " " in cut:
+                cut = cut.rsplit(" ", 1)[0]
+            title = cut + "…"
         lines.append(f"{arrow} {len(lines)+1}. {title}")
-    caption = chr(10).join(lines)
-    if len(caption) > 1000:
-        while len(caption) > 1000 and len(lines) > 3:
+    body = "\n".join(lines)
+    bullet = next_channel_bullet()
+    tap = next_channel_tap()
+    footer = []
+    if price_per is not None and int(price_per or 0) >= 0:
+        footer.append(f"{bullet} {style_title('One movie')} {style_title(str(int(price_per)) + 'KES')}")
+    if get_all_price is not None and int(get_all_price or 0) > 0:
+        n = len(movies)
+        footer.append(f"{bullet} {style_title(str(n) + ' movie(s)')} · {style_title(str(int(get_all_price)) + ' KES')}")
+    footer.append(f"{tap} {style_sub('Tap a movie to get it, or GET ALL ONCE')}")
+    caption = body + "\n\n" + "\n".join(footer)
+    if len(caption) > 1020:
+        while len(caption) > 1020 and len(lines) > 2:
             lines.pop()
-            caption = chr(10).join(lines) + chr(10) + f"… +{len(movies)-len(lines)} more"
+            body = "\n".join(lines) + f"\n… +{len(movies)-len(lines)} more"
+            caption = body + "\n\n" + "\n".join(footer)
     try:
         caption = apply_premium_emojis(caption)
     except Exception:
@@ -5067,14 +5712,9 @@ async def post_to_channel_as_album_with_buttons(context, channel_id, poster_file
         
         movie_buttons = []
         for i, movie in enumerate(saved_movies[:9]):
-            title_display = clean_movie_title_for_button(movie.get('title', 'Unknown'))
-            part_match = re.search(r'(\d+)$', title_display)
-            if part_match:
-                title_display = f"PRT {part_match.group(1)}"
-            else:
-                if len(title_display) > 16:
-                    title_display = title_display[:14] + "…"
-            movie_buttons.append(InlineKeyboardButton(title_display, callback_data=f"get_movie_{movie.get('token')}"))
+            # Show readable title on button (like channel sample), not over-truncated PRT only
+            title_display = clean_movie_title_for_button(movie.get('title') or movie.get('button_title') or 'Movie', max_len=22)
+            movie_buttons.append(InlineKeyboardButton(title_display, url=f"https://t.me/{context.bot.username}?start={movie.get('token')}"))
         
         keyboard_rows = []
         for i in range(0, min(len(movie_buttons), 9), 3):
@@ -5082,11 +5722,15 @@ async def post_to_channel_as_album_with_buttons(context, channel_id, poster_file
             if row:
                 keyboard_rows.append(row)
         
-        keyboard_rows.append([InlineKeyboardButton(f"🎯 GET ALL {total_movies} ONCE — {price_text}", callback_data=f"get_movie_{main_token}")])
-        keyboard_rows.append([InlineKeyboardButton("📢 Share Collection", url=f"https://t.me/share/url?url={bot_link}")])
+        keyboard_rows.append([InlineKeyboardButton(f"🎯 GET ALL ONCE — {price_text}", url=bot_link)])
         keyboard = InlineKeyboardMarkup(keyboard_rows)
         
-        album_caption = apply_premium_emojis(f"<b>{escape_html(upload_title)}</b>\n\n📦 {total_movies} movies • 💰 {price_text}\n👇 Tap a movie below or GET ALL ONCE")
+        # Full titles + serif One movie / Get all once (screenshot style)
+        album_caption = build_album_caption(
+            saved_movies[:9],
+            price_per=price,
+            get_all_price=(price * total_movies if price and total_movies else 0),
+        )
         
         if poster_file_ids:
             try:
@@ -5183,7 +5827,9 @@ async def confronterking_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await update.message.reply_text("❌ Unauthorized.")
         return
     
-    admin_confronter_king_sessions[admin.id] = init_confronter_king_session(admin.id)
+    session = init_confronter_king_session(admin.id)
+    session["post_mode"] = "parts"  # individual PRT buttons
+    admin_confronter_king_sessions[admin.id] = session
     
     channels = []
     if PUBLIC_CHANNEL_USERNAME:
@@ -5208,22 +5854,80 @@ async def confronterking_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE)
     
     await update.message.reply_text(
         f"👑 <b>Confronter King Upload</b>\n\n"
-        f"<b>For Series with Parts</b>\n"
-        f"• Thor 1-3 → Part 1, Part 2, Part 3\n"
-        f"• Prison Break 1-42 → Part 1 (FREE), Part 2 (FREE)\n"
-        f"• Breaking Bad 12 → Part 12\n\n"
-        f"<b>FREE Parts:</b>\n"
-        f"• Series 1-5: Part 1 is FREE\n"
-        f"• Series 1-10+: Part 1 & 2 are FREE\n\n"
-        f"<b>Get All Once Discount:</b>\n"
-        f"• 10+ series: -20 KES\n"
-        f"• 20+ series: -40 KES\n\n"
+        f"<b>For Series with Parts</b> (PRT 1, PRT 2, …)\n"
+        f"Free: Part 1 (≤10 parts) or Part 1&2 (>10)\n\n"
         f"<b>Step 1: Select Channel</b>\n"
         f"<b>Step 2: Select Price</b>\n"
         f"<b>Step 3: Choose Prefix</b>\n"
         f"<b>Step 4: Send Poster + Videos</b>",
         reply_markup=InlineKeyboardMarkup(keyboard),
         parse_mode=ParseMode.HTML
+    )
+
+
+async def confronterking2_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Grouped parts: PRT 1-2, PRT 3-4 … user chooses group size 2–20."""
+    admin = update.effective_user
+    if admin.id not in ADMIN_IDS:
+        await update.message.reply_text("❌ Unauthorized.")
+        return
+    session = init_confronter_king_session(admin.id)
+    session["post_mode"] = "grouped"
+    session["group_size"] = None
+    admin_confronter_king_sessions[admin.id] = session
+    # Ask group size first (2–20), 4 buttons per row
+    rows = []
+    nums = list(range(2, 21))
+    for i in range(0, len(nums), 4):
+        rows.append([InlineKeyboardButton(str(n), callback_data=f"ck2_group_{n}") for n in nums[i:i+4]])
+    rows.append([InlineKeyboardButton("❌ Cancel", callback_data="ck_cancel")])
+    await update.message.reply_text(
+        "👑 <b>Confronter King 2 — Grouped Parts</b>\n\n"
+        "Choose how many parts per button group.\n"
+        "Example: <b>2</b> → PRT 1-2, PRT 3-4\n"
+        "Example: <b>3</b> → PRT 1-3, PRT 4-6\n\n"
+        "Or type a number 2–20.",
+        reply_markup=InlineKeyboardMarkup(rows),
+        parse_mode=ParseMode.HTML,
+    )
+
+
+async def confronterking3_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Large series: channel shows only title + 'Click here to get it'. Parts chosen in bot."""
+    admin = update.effective_user
+    if admin.id not in ADMIN_IDS:
+        await update.message.reply_text("❌ Unauthorized.")
+        return
+    session = init_confronter_king_session(admin.id)
+    session["post_mode"] = "large"
+    admin_confronter_king_sessions[admin.id] = session
+    channels = []
+    if PUBLIC_CHANNEL_USERNAME:
+        channels.append({"name": f"📢 {PUBLIC_CHANNEL_USERNAME}", "id": PUBLIC_CHANNEL_USERNAME})
+    if MY_CHANNEL:
+        channels.append({"name": f"📢 {MY_CHANNEL}", "id": MY_CHANNEL})
+    if CHANNEL_ID:
+        channels.append({"name": f"📢 Channel ID: {CHANNEL_ID}", "id": str(CHANNEL_ID)})
+    if channels_collection is not None:
+        for ch in channels_collection.find():
+            channels.append({"name": f"📢 {ch.get('title', 'Channel')}", "id": str(ch.get('channel_id'))})
+    keyboard = []
+    for ch in channels[:10]:
+        keyboard.append([InlineKeyboardButton(ch["name"], callback_data=f"ck_channel_{ch['id']}")])
+    keyboard.append([InlineKeyboardButton("💰 0 KES (FREE)", callback_data="ck_price_0")])
+    keyboard.append([InlineKeyboardButton("💰 10 KES", callback_data="ck_price_10")])
+    keyboard.append([InlineKeyboardButton("💰 20 KES", callback_data="ck_price_20")])
+    keyboard.append([InlineKeyboardButton("💰 Send Your Price", callback_data="ck_price_custom")])
+    keyboard.append([InlineKeyboardButton("💰 Default Price", callback_data="ck_price_default")])
+    keyboard.append([InlineKeyboardButton("❌ Cancel", callback_data="ck_cancel")])
+    await update.message.reply_text(
+        "👑 <b>Confronter King 3 — Large Series</b>\n\n"
+        "Channel post: poster + title + one button <b>Click here to get it</b>.\n"
+        "In bot user types parts (e.g. <code>1,2,3</code> or <code>10, 15, 89</code>)\n"
+        "or uses grouped / paged part buttons + Get All Once.\n\n"
+        "Select channel & price, then poster + videos.",
+        reply_markup=InlineKeyboardMarkup(keyboard),
+        parse_mode=ParseMode.HTML,
     )
 
 async def handle_confronter_king_channel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -5239,6 +5943,41 @@ async def handle_confronter_king_channel_callback(update: Update, context: Conte
     if data == "ck_cancel":
         admin_confronter_king_sessions.pop(admin.id, None)
         await query.edit_message_text("❌ Cancelled.")
+        return
+
+    if data.startswith("ck2_group_"):
+        try:
+            gs = int(data.replace("ck2_group_", ""))
+        except Exception:
+            gs = 2
+        session = admin_confronter_king_sessions.get(admin.id) or init_confronter_king_session(admin.id)
+        session["post_mode"] = "grouped"
+        session["group_size"] = max(2, min(20, gs))
+        admin_confronter_king_sessions[admin.id] = session
+        channels = []
+        if PUBLIC_CHANNEL_USERNAME:
+            channels.append({"name": f"📢 {PUBLIC_CHANNEL_USERNAME}", "id": PUBLIC_CHANNEL_USERNAME})
+        if MY_CHANNEL:
+            channels.append({"name": f"📢 {MY_CHANNEL}", "id": MY_CHANNEL})
+        if CHANNEL_ID:
+            channels.append({"name": f"📢 Channel ID: {CHANNEL_ID}", "id": str(CHANNEL_ID)})
+        if channels_collection is not None:
+            for ch in channels_collection.find():
+                channels.append({"name": f"📢 {ch.get('title', 'Channel')}", "id": str(ch.get('channel_id'))})
+        keyboard = []
+        for ch in channels[:10]:
+            keyboard.append([InlineKeyboardButton(ch["name"], callback_data=f"ck_channel_{ch['id']}")])
+        keyboard.append([InlineKeyboardButton("💰 0 KES (FREE)", callback_data="ck_price_0")])
+        keyboard.append([InlineKeyboardButton("💰 10 KES", callback_data="ck_price_10")])
+        keyboard.append([InlineKeyboardButton("💰 20 KES", callback_data="ck_price_20")])
+        keyboard.append([InlineKeyboardButton("💰 Send Your Price", callback_data="ck_price_custom")])
+        keyboard.append([InlineKeyboardButton("💰 Default Price", callback_data="ck_price_default")])
+        keyboard.append([InlineKeyboardButton("❌ Cancel", callback_data="ck_cancel")])
+        await query.edit_message_text(
+            f"✅ Group size set to <b>{session['group_size']}</b>\n\nNow select channel & price, then poster + videos.",
+            reply_markup=InlineKeyboardMarkup(keyboard),
+            parse_mode=ParseMode.HTML,
+        )
         return
     
     if data.startswith("ck_channel_"):
@@ -5474,76 +6213,301 @@ def calculate_discount(total_parts: int, base_price: int) -> int:
     free_count = n // 5  # 5→1, 9→1, 10→2, 14→2, 15→3
     return max(0, free_count * unit)
 
-async def post_series_to_channel_with_parts(context, channel_id, poster_file_id, saved_movies, main_token, get_all_price, total_parts, upload_title, price_per_part=None):
+
+def parse_part_selection_text(text: str, max_part: int = 9999) -> list:
+    """Parse '1,2,3' or '1-40' or '2-7,10,15' into sorted unique part numbers."""
+    text = (text or "").strip().replace(" ", "")
+    if not text:
+        return []
+    parts = set()
+    for chunk in text.split(","):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        m = re.match(r"^(\d+)\s*[-–—]\s*(\d+)$", chunk)
+        if m:
+            a, b = int(m.group(1)), int(m.group(2))
+            if a > b:
+                a, b = b, a
+            for n in range(a, b + 1):
+                if 1 <= n <= max_part:
+                    parts.add(n)
+        elif chunk.isdigit():
+            n = int(chunk)
+            if 1 <= n <= max_part:
+                parts.add(n)
+    return sorted(parts)
+
+
+def get_series_parts_docs(main_token: str) -> list:
+    """Load part movies for a series, sorted by part_number."""
+    if movies_collection is None:
+        return []
+    try:
+        docs = list(movies_collection.find({
+            "$or": [
+                {"bundle_parent": main_token},
+                {"bundle_token": main_token},
+            ]
+        }))
+        docs.sort(key=lambda d: int(d.get("part_number") or d.get("collection_index") or 0))
+        return docs
+    except Exception as e:
+        logger.error(f"get_series_parts_docs: {e}")
+        return []
+
+
+async def deliver_free_parts_and_charge_paid(update, context, main_token: str, selected_parts: list, series=None):
+    """
+    Deliver free parts immediately. Collect paid parts → one payment for all of them.
+    selected_parts = list of part numbers (ints).
+    """
+    user = update.effective_user
+    chat_id = update.effective_chat.id
+    parts = get_series_parts_docs(main_token)
+    if not parts:
+        await context.bot.send_message(chat_id=chat_id, text=add_footer("❌ No parts found for this series."), parse_mode=ParseMode.HTML)
+        return
+    total_parts = len(parts)
+    series = series or (series_bundles_collection.find_one({"token": main_token}) if series_bundles_collection is not None else None)
+    title = (series or {}).get("title") or (parts[0].get("collection_title") if parts else "Series")
+
+    # Map part_number → doc
+    by_num = {}
+    for d in parts:
+        pn = int(d.get("part_number") or 0)
+        if pn:
+            by_num[pn] = d
+        else:
+            by_num[len(by_num) + 1] = d
+
+    free_docs, paid_docs = [], []
+    for pn in selected_parts:
+        doc = by_num.get(pn)
+        if not doc:
+            continue
+        is_free = bool(doc.get("is_free")) or int(doc.get("price") or 0) == 0 or is_part_free(pn, total_parts)
+        if is_free or user_owns_movie(user.id, doc.get("token")):
+            free_docs.append(doc)
+        else:
+            paid_docs.append(doc)
+
+    # Deliver free / owned immediately
+    for doc in free_docs:
+        try:
+            await forward_movie(update, context, doc)
+        except Exception as e:
+            logger.error(f"free part deliver: {e}")
+            try:
+                await auto_deliver_movie(user.id, doc.get("token"), context)
+            except Exception:
+                pass
+
+    if not paid_docs:
+        if free_docs:
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=add_footer(f"✅ Delivered {len(free_docs)} free/owned part(s)."),
+                parse_mode=ParseMode.HTML,
+            )
+        else:
+            await context.bot.send_message(chat_id=chat_id, text=add_footer("❌ No matching parts."), parse_mode=ParseMode.HTML)
+        return
+
+    # Payment for all paid parts in selection
+    unit = int((series or {}).get("price_per_part") or paid_docs[0].get("price") or get_default_price())
+    pay_total = sum(int(d.get("price") or unit) for d in paid_docs)
+    tokens = [d.get("token") for d in paid_docs if d.get("token")]
+    part_labels = []
+    for d in paid_docs:
+        pn = d.get("part_number") or "?"
+        part_labels.append(f"PRT {pn}")
+
+    # Poster display
+    poster = (series or {}).get("poster_file_id") or (series or {}).get("poster_url") or ""
+    if not poster and paid_docs:
+        poster = paid_docs[0].get("poster_file_id") or paid_docs[0].get("poster_url") or ""
+
+    ref = f"grp_{secrets.token_hex(4)}"
+    track_pending_payment(user.id, ref)
+    if payments_collection is not None:
+        payments_collection.insert_one({
+            "reference": ref,
+            "user_id": user.id,
+            "chat_id": chat_id,
+            "amount": pay_total,
+            "status": "pending",
+            "created_at": datetime.utcnow(),
+            "cart_tokens": tokens,
+            "is_cart": True,
+            "series_token": main_token,
+            "auto_deliver": True,
+        })
+
+    free_note = f"\n🎁 Free sent: {len(free_docs)}" if free_docs else ""
+    caption = (
+        f"🎥 {style_title(str(title))}\n"
+        f"{style_sub('Parts')}: {', '.join(part_labels)}\n"
+        f"{style_sub('Pay')}: {pay_total} KES"
+        f"{free_note}"
+    )
+    caption = add_footer(apply_premium_emojis(caption))
+    plans = get_subscription_plans()
+    kb = build_payment_keyboard(None, ref, pay_total, user.id, plans, include_subs=False)
+
+    if poster:
+        try:
+            await send_html_safe(context.bot, chat_id, caption, reply_markup=kb, photo=poster)
+            return
+        except Exception as e:
+            logger.warning(f"group poster send: {e}")
+    await send_html_safe(context.bot, chat_id, caption, reply_markup=kb)
+
+
+async def show_king3_series_picker(update, context, series):
+    """King3 large series: poster + group size / type parts / get all once."""
+    user = update.effective_user
+    chat_id = update.effective_chat.id
+    main_token = series.get("token")
+    title = series.get("title") or "Series"
+    total = int(series.get("total_parts") or series.get("episode_count") or len(series.get("episodes") or []))
+    price_all = int(series.get("price") or 0)
+    unit = int(series.get("price_per_part") or get_default_price())
+    poster = series.get("poster_file_id") or series.get("poster_url") or ""
+
+    context.user_data["king3_token"] = main_token
+    context.user_data["awaiting_king3_parts"] = True
+
+    caption = (
+        f"🎥 {style_title(str(title))}\n"
+        f"{style_sub('Parts')}: {total}  ·  {style_sub('Each')}: {unit} KES\n"
+        f"{style_sub('Full')}: {price_all} KES\n"
+        f"{style_sub('Tap a range')}"
+    )
+    caption = add_footer(apply_premium_emojis(caption))
+
+    # Group size 2–20 in 4 columns
+    rows = []
+    nums = list(range(2, 21))
+    for i in range(0, len(nums), 4):
+        rows.append([
+            InlineKeyboardButton(f"Grp {n}", callback_data=f"k3grp_{main_token}_{n}")
+            for n in nums[i:i+4]
+        ])
+    rows.append([InlineKeyboardButton(f"🎯 GET ALL {total} ONCE — {price_all} KES", callback_data=f"k3all_{main_token}")])
+    rows.append([InlineKeyboardButton("◀️ Home", callback_data="back")])
+    kb = InlineKeyboardMarkup(rows)
+
+    if poster:
+        try:
+            await send_html_safe(context.bot, chat_id, caption, reply_markup=kb, photo=poster)
+            return
+        except Exception as e:
+            logger.warning(f"king3 poster: {e}")
+    await send_html_safe(context.bot, chat_id, caption, reply_markup=kb)
+
+
+async def show_king3_group_buttons(update, context, main_token: str, group_size: int):
+    """After user picks group size, show PRT range buttons for that grouping."""
+    query = update.callback_query
+    parts = get_series_parts_docs(main_token)
+    series = series_bundles_collection.find_one({"token": main_token}) if series_bundles_collection is not None else None
+    title = (series or {}).get("title") or "Series"
+    total = len(parts) or int((series or {}).get("total_parts") or 0)
+    gs = max(2, min(20, int(group_size)))
+    rows = []
+    btns = []
+    for i in range(0, total, gs):
+        start_p = i + 1
+        end_p = min(i + gs, total)
+        # Prefer real part numbers from docs
+        if parts:
+            chunk = parts[i:i+gs]
+            start_p = int(chunk[0].get("part_number") or start_p)
+            end_p = int(chunk[-1].get("part_number") or end_p)
+        label = f"PRT {start_p}-{end_p}" if start_p != end_p else f"PRT {start_p}"
+        btns.append(InlineKeyboardButton(label, callback_data=f"k3sel_{main_token}_{start_p}_{end_p}"))
+    for i in range(0, len(btns), 4):
+        rows.append(btns[i:i+4])
+    rows.append([InlineKeyboardButton("✏️ Type part numbers", callback_data=f"k3type_{main_token}")])
+    rows.append([InlineKeyboardButton("◀️ Back", callback_data=f"k3back_{main_token}")])
+    kb = InlineKeyboardMarkup(rows)
+    text = add_footer(
+        f"🎥 {style_title(str(title))}\n"
+        f"{style_sub('Group')}: {gs}\n"
+        f"{style_sub('Tap a range')}"
+    )
+    if query:
+        try:
+            await query.edit_message_caption(caption=text, reply_markup=kb, parse_mode=ParseMode.HTML)
+            return
+        except Exception:
+            try:
+                await query.edit_message_text(text=text, reply_markup=kb, parse_mode=ParseMode.HTML)
+                return
+            except Exception:
+                pass
+    await context.bot.send_message(chat_id=update.effective_chat.id, text=text, reply_markup=kb, parse_mode=ParseMode.HTML)
+
+
+async def post_series_to_channel_with_parts(context, channel_id, poster_file_id, saved_movies, main_token, get_all_price, total_parts, upload_title, price_per_part=None, post_mode="parts", group_size=None):
     try:
         bot_link = f"https://t.me/{context.bot.username}?start={main_token}"
         price_text = f"{get_all_price} KES" if get_all_price > 0 else "FREE 🎁"
-        
-        part_buttons = []
-        for i, movie in enumerate(saved_movies, 1):
-            # Prefer short PRT / free label so buttons fit well
-            part_num = movie.get("part_number") or extract_part_number(movie.get("title", "") or "") or i
-            # No gift emoji on buttons — free is already stated in caption
-            clean_part = f"PRT {part_num}"
-            if len(clean_part) > 16:
-                clean_part = clean_part[:14] + "…"
-            part_buttons.append(InlineKeyboardButton(clean_part, url=f"https://t.me/{context.bot.username}?start={movie.get('token')}"))
-        
-        keyboard_rows = []
-        for i in range(0, len(part_buttons), 5):
-            row = part_buttons[i:i+5]
-            if row:
-                keyboard_rows.append(row)
-        
+        n_parts = len(saved_movies)
         discount_text = ""
         try:
-            _unit = price_per_part
-            if _unit is None:
-                _unit = 10
-            if len(saved_movies) >= 5:
-                discount = calculate_discount(len(saved_movies), int(_unit) if _unit else 10)
+            _unit = price_per_part if price_per_part is not None else 10
+            if n_parts >= 5:
+                discount = calculate_discount(n_parts, int(_unit) if _unit else 10)
                 if discount > 0:
                     discount_text = f" (💰 -{discount} KES)"
         except Exception:
             pass
-        
-        keyboard_rows.append([InlineKeyboardButton(f"🎯 GET ALL {len(saved_movies)} ONCE — {price_text}{discount_text}", url=bot_link)])
-        keyboard_rows.append([InlineKeyboardButton("📢 Share Collection", url=f"https://t.me/share/url?url={bot_link}")])
-        keyboard = InlineKeyboardMarkup(keyboard_rows)
 
-        # Free parts text (Part 1 free for <=10, Part 1&2 free for >10)
-        n_parts = len(saved_movies)
-        if n_parts > 10:
-            free_txt = "🎁 Part 1 & 2 FREE — Watch free"
-        elif n_parts >= 1:
-            free_txt = "🎁 Part 1 FREE — Watch free"
+        keyboard_rows = []
+        post_mode = (post_mode or "parts").lower()
+
+        if post_mode == "large":
+            # Large series: single button only → bot shows part picker
+            keyboard_rows.append([InlineKeyboardButton("👉 Click here to get it", url=bot_link)])
+        elif post_mode == "grouped" and group_size and int(group_size) >= 2:
+            gs = max(2, min(20, int(group_size)))
+            # Group deep-link: g_{main}_{startPart}_{endPart} → bot delivers free + charges paid parts in range
+            grp_btns = []
+            for i in range(0, n_parts, gs):
+                chunk = saved_movies[i:i+gs]
+                if not chunk:
+                    continue
+                start_p = int(chunk[0].get("part_number") or (i + 1))
+                end_p = int(chunk[-1].get("part_number") or (i + len(chunk)))
+                label = f"PRT {start_p}-{end_p}" if start_p != end_p else f"PRT {start_p}"
+                if len(label) > 18:
+                    label = label[:16] + "…"
+                # payload must be 64 chars max, A-Za-z0-9_-
+                grp_payload = f"g_{main_token}_{start_p}_{end_p}"
+                grp_btns.append(InlineKeyboardButton(label, url=f"https://t.me/{context.bot.username}?start={grp_payload}"))
+            for i in range(0, len(grp_btns), 4):
+                keyboard_rows.append(grp_btns[i:i+4])
+            keyboard_rows.append([InlineKeyboardButton(f"🎯 GET ALL {n_parts} ONCE — {price_text}{discount_text}", url=bot_link)])
         else:
-            free_txt = ""
-        # Unit price (each paid part)
-        unit = price_per_part
-        if unit is None:
-            try:
-                unit = int(round(float(get_all_price) / max(1, n_parts))) if get_all_price else 0
-            except Exception:
-                unit = 0
-            # Prefer stored part price from first paid movie
-            for m in saved_movies:
-                if not m.get("is_free") and m.get("price"):
-                    try:
-                        unit = int(m.get("price"))
-                        break
-                    except Exception:
-                        pass
-        unit_txt = f"{unit} KES" if unit and unit > 0 else "FREE"
-        caption = (
-            f"📦 <b>{escape_html(upload_title)}</b> 🚀 Collection ({n_parts} parts)\n"
-            f"{n_parts} parts | 💰 {price_text}\n"
-            f"💵 Each part <b>{unit_txt}</b>"
-        )
-        if free_txt:
-            caption += f"\n{free_txt}"
-        
-        # Premium animated emojis in channel post captions
+            # Default: individual PRT buttons (5 per row)
+            part_buttons = []
+            for i, movie in enumerate(saved_movies, 1):
+                part_num = movie.get("part_number") or extract_part_number(movie.get("title", "") or "") or i
+                clean_part = f"PRT {part_num}"
+                if len(clean_part) > 16:
+                    clean_part = clean_part[:14] + "…"
+                part_buttons.append(InlineKeyboardButton(clean_part, url=f"https://t.me/{context.bot.username}?start={movie.get('token')}"))
+            for i in range(0, len(part_buttons), 5):
+                row = part_buttons[i:i+5]
+                if row:
+                    keyboard_rows.append(row)
+            keyboard_rows.append([InlineKeyboardButton(f"🎯 GET ALL {n_parts} ONCE — {price_text}{discount_text}", url=bot_link)])
+
+        keyboard = InlineKeyboardMarkup(keyboard_rows)
+        # Clean caption: series title only
+        caption = f"<b>{escape_html(upload_title)}</b>"
         try:
             caption = apply_premium_emojis(caption)
         except Exception:
@@ -5619,14 +6583,20 @@ async def confronterisundefeated_cmd(update: Update, context: ContextTypes.DEFAU
     saved_movies = []
     movie_links = []
     
-    upload_title = f"{prefix} Collection" if prefix else "Movie Collection"
+    # Admin-typed prefix is the series title/caption (not "... Collection")
+    upload_title = (prefix or "").strip() or "Series"
     main_token = generate_count_token()
     existing_tokens.append(main_token)
     
     for i, movie_data in enumerate(movies, 1):
         title = movie_data.get("title", "Unknown Movie")
         part_number = movie_data.get("part_number", i)
-        button_title = clean_movie_title_for_button(title)
+        # Keep part detection from video caption; display title = prefix + part
+        if upload_title and part_number:
+            display_title = f"{upload_title} {part_number}"
+        else:
+            display_title = title
+        button_title = clean_movie_title_for_button(display_title)
         file_id = movie_data.get("file_id")
         file_type = movie_data.get("file_type", "video")
         
@@ -5638,7 +6608,7 @@ async def confronterisundefeated_cmd(update: Update, context: ContextTypes.DEFAU
         individual_token = generate_count_token()
         existing_tokens.append(individual_token)
         
-        movie_doc = {"token": individual_token, "bundle_token": main_token, "title": title, "button_title": button_title, "part_number": part_number, "part_display": part_display, "is_free": is_free, "description": f"Part {part_number} of {total_parts}", "price": part_price, "poster_url": poster_url or "", "poster_file_id": (session.get("poster_file_id") or ""), "poster_caption": poster_caption, "file_id": file_id, "file_type": file_type, "channel_id": None, "message_id": None, "private_link": "", "category": "movie", "downloads": 0, "created_at": datetime.utcnow(), "is_bundle_part": True, "bundle_parent": main_token, "collection_title": upload_title, "collection_total": total_parts, "collection_index": i}
+        movie_doc = {"token": individual_token, "bundle_token": main_token, "title": display_title, "raw_title": title, "button_title": button_title, "part_number": part_number, "part_display": part_display, "is_free": is_free, "description": f"Part {part_number} of {total_parts}", "price": part_price, "poster_url": poster_url or "", "poster_file_id": (session.get("poster_file_id") or ""), "poster_caption": poster_caption, "file_id": file_id, "file_type": file_type, "channel_id": None, "message_id": None, "private_link": "", "category": "series", "downloads": 0, "created_at": datetime.utcnow(), "is_bundle_part": True, "bundle_parent": main_token, "collection_title": upload_title, "collection_total": total_parts, "collection_index": i}
         
         try:
             movies_collection.insert_one(movie_doc)
@@ -5655,7 +6625,29 @@ async def confronterisundefeated_cmd(update: Update, context: ContextTypes.DEFAU
         for movie in saved_movies:
             episodes.append({"private_link": f"https://t.me/{context.bot.username}?start={movie.get('token')}", "title": movie.get("title"), "button_title": movie.get("button_title", ""), "channel_id": "", "message_id": 0, "file_id": movie.get("file_id"), "file_type": movie.get("file_type", "video"), "token": movie.get("token")})
         
-        bundle_data = {"token": main_token, "title": f"{upload_title} ({total_parts} parts)", "button_title": clean_movie_title_for_button(prefix or "Collection"), "price": get_all_price, "original_price": price_per_movie * total_parts, "discount": discount, "total_parts": total_parts, "free_parts": sum(1 for m in saved_movies if m.get("is_free", False)), "category": "series", "description": f"Collection of {total_parts} parts. {discount} KES discount applied!", "poster_url": poster_url, "episodes": episodes, "episode_count": len(episodes), "created_at": datetime.utcnow(), "downloads": 0, "is_confronter_bundle": True, "is_collection": True}
+        bundle_data = {
+            "token": main_token,
+            "title": f"{upload_title} ({total_parts} parts)",
+            "button_title": clean_movie_title_for_button(upload_title or prefix or "Series"),
+            "price": get_all_price,
+            "original_price": price_per_movie * total_parts,
+            "discount": discount,
+            "price_per_part": price_per_movie,
+            "total_parts": total_parts,
+            "free_parts": sum(1 for m in saved_movies if m.get("is_free", False)),
+            "category": "series",
+            "description": f"Collection of {total_parts} parts.",
+            "poster_url": poster_url,
+            "poster_file_id": poster_file_id or "",
+            "episodes": episodes,
+            "episode_count": len(episodes),
+            "created_at": datetime.utcnow(),
+            "downloads": 0,
+            "is_confronter_bundle": True,
+            "is_collection": True,
+            "post_mode": (session or {}).get("post_mode") or "parts",
+            "group_size": (session or {}).get("group_size"),
+        }
         try:
             series_bundles_collection.insert_one(bundle_data)
         except Exception as e:
@@ -5675,10 +6667,17 @@ async def confronterisundefeated_cmd(update: Update, context: ContextTypes.DEFAU
             logger.error(f"confronterking mirror: {_mirror_err}")
 
     if channel_to_post and bundle_data and saved_movies:
-        await update.message.reply_text("📤 Posting to channel with part buttons...")
-        success = await post_series_to_channel_with_parts(context=context, channel_id=channel_to_post, poster_file_id=poster_file_id, saved_movies=saved_movies, main_token=main_token, get_all_price=get_all_price, total_parts=total_parts, upload_title=upload_title, price_per_part=price_per_movie)
+        _mode = (session or {}).get("post_mode") or "parts"
+        _gs = (session or {}).get("group_size")
+        await update.message.reply_text(f"📤 Posting to channel ({_mode})...")
+        success = await post_series_to_channel_with_parts(
+            context=context, channel_id=channel_to_post, poster_file_id=poster_file_id,
+            saved_movies=saved_movies, main_token=main_token, get_all_price=get_all_price,
+            total_parts=total_parts, upload_title=upload_title, price_per_part=price_per_movie,
+            post_mode=_mode, group_size=_gs,
+        )
         if success:
-            await update.message.reply_text(f"✅ Posted to channel with {len(saved_movies)} part buttons!")
+            await update.message.reply_text(f"✅ Posted to channel!")
         else:
             await update.message.reply_text("⚠️ Failed to post to channel.")
     
@@ -7195,6 +8194,30 @@ async def _handle_webhook_payment_success(reference: str, user_id: int, chat_id:
         except Exception as e:
             logger.error(f"ban unlock after pay: {e}")
         return
+    # Wallet top-up (strict — never if movie/series/cart tokens present)
+    payment_record = payments_collection.find_one({"reference": reference}) if payments_collection is not None else None
+    if is_wallet_topup_payment(reference=reference, payment_record=payment_record):
+        try:
+            top_amt = int(payment_record.get("amount") or amount_kes or 0) if payment_record else int(amount_kes or 0)
+            pay, credit, bonus = wallet_topup_credit(top_amt)
+            new_bal = add_wallet_balance(user_id, credit, reason="topup", ref=reference)
+            try:
+                bonus_line = f"\n{style_sub('Bonus')}: +{bonus} KES" if bonus else ""
+                await application.bot.send_message(
+                    chat_id=chat_id or user_id,
+                    text=add_footer(
+                        f"✅ {style_title('Wallet topped up')}\n"
+                        f"{style_sub('Credited')}: +{credit} KES{bonus_line}\n"
+                        f"{style_sub('Balance')}: {new_bal} KES"
+                    ),
+                    parse_mode=ParseMode.HTML,
+                )
+            except Exception:
+                pass
+            logger.info(f"Wallet topup user={user_id} pay={pay} credit={credit} bonus={bonus} bal={new_bal}")
+        except Exception as e:
+            logger.error(f"wallet topup credit: {e}")
+        return
     if is_subscription and plan:
         create_subscription(user_id, plan, reference)
         try:
@@ -7257,11 +8280,59 @@ async def process_payhero_callback(callback_data: dict):
     plan = pending.get("plan")
     cart_tokens = pending.get("cart_tokens", [])
     is_cart = pending.get("is_cart", False)
+    ref = pending.get("reference") or external_ref
     logger.info(f"🚀 PayHero: Processing delivery for user={user_id}, movie={movie_token}, series={series_token}, cart={is_cart}")
     if payments_collection is not None:
-        payments_collection.update_one({"reference": pending.get('reference', external_ref)}, {"$set": {"status": "success", "paid_at": datetime.utcnow(), "payment_method": "payhero", "mpesa_receipt": mpesa_receipt, "phone": phone, "amount": amount}}, upsert=True)
+        payments_collection.update_one({"reference": ref}, {"$set": {"status": "success", "paid_at": datetime.utcnow(), "payment_method": "payhero", "mpesa_receipt": mpesa_receipt, "phone": phone, "amount": amount}}, upsert=True)
     clear_pending_payment_tracker(user_id)
     pending_payhero_collection.update_one({"_id": pending["_id"]}, {"$set": {"status": "completed", "completed_at": datetime.utcnow(), "mpesa_receipt": mpesa_receipt}})
+
+    # Wallet top-up (strict — movie/series/cart never treated as top-up)
+    pay_rec = payments_collection.find_one({"reference": ref}) if payments_collection is not None else None
+    is_wtop = is_wallet_topup_payment(reference=ref, pending=pending, payment_record=pay_rec)
+    if is_wtop:
+        try:
+            top_amt = int((pay_rec or {}).get("amount") or pending.get("price") or pending.get("amount") or amount or 0)
+        except Exception:
+            top_amt = int(amount or 0)
+        pay, credit, bonus = wallet_topup_credit(top_amt)
+        new_bal = add_wallet_balance(user_id, credit, reason="topup", ref=ref)
+        try:
+            if payments_collection is not None and ref:
+                payments_collection.update_one(
+                    {"reference": ref},
+                    {"$set": {
+                        "status": "success",
+                        "is_wallet_topup": True,
+                        "type": "wallet_topup",
+                        "credited": credit,
+                        "bonus": bonus,
+                        "paid_at": datetime.utcnow(),
+                    }},
+                    upsert=True,
+                )
+        except Exception:
+            pass
+        bonus_line = f"\n{style_sub('Bonus')}: +{bonus} KES" if bonus else ""
+        try:
+            await application.bot.send_message(
+                chat_id=chat_id,
+                text=add_footer(
+                    f"✅ {style_title('Wallet topped up')}\n"
+                    f"{style_sub('Credited')}: +{credit} KES{bonus_line}\n"
+                    f"{style_sub('Balance')}: {new_bal} KES"
+                ),
+                parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("💳 My Wallet", callback_data="wallet_home")],
+                    [InlineKeyboardButton("🏠 Home", callback_data="back")],
+                ]),
+            )
+        except Exception as e:
+            logger.error(f"PayHero wallet notify: {e}")
+        logger.info(f"Wallet topup (payhero) user={user_id} pay={pay} credit={credit} bonus={bonus} bal={new_bal} ref={ref}")
+        return
+
     if is_subscription and plan:
         create_subscription(user_id, plan, external_ref)
         plan_info = get_subscription_plans().get(plan, {})
@@ -7312,7 +8383,29 @@ Use /start to browse movies.""",
         try:
             payment_record = payments_collection.find_one({"reference": pending.get("reference") or external_ref}) if payments_collection is not None else None
             if payment_record:
-                if payment_record.get("is_subscription") or payment_record.get("type") == "subscription":
+                if is_wallet_topup_payment(reference=payment_record.get("reference"), payment_record=payment_record):
+                    try:
+                        top_amt = int(payment_record.get("amount") or amount or 0)
+                    except Exception:
+                        top_amt = int(amount or 0)
+                    pay, credit, bonus = wallet_topup_credit(top_amt)
+                    new_bal = add_wallet_balance(user_id, credit, reason="topup", ref=payment_record.get("reference") or external_ref)
+                    bonus_line = f"\n{style_sub('Bonus')}: +{bonus} KES" if bonus else ""
+                    await application.bot.send_message(
+                        chat_id=chat_id,
+                        text=add_footer(
+                            f"✅ {style_title('Wallet topped up')}\n"
+                            f"{style_sub('Credited')}: +{credit} KES{bonus_line}\n"
+                            f"{style_sub('Balance')}: {new_bal} KES"
+                        ),
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=InlineKeyboardMarkup([
+                            [InlineKeyboardButton("💳 My Wallet", callback_data="wallet_home")],
+                            [InlineKeyboardButton("🏠 Home", callback_data="back")],
+                        ]),
+                    )
+                    recovered = True
+                elif payment_record.get("is_subscription") or payment_record.get("type") == "subscription":
                     plan = payment_record.get("plan") or plan
                     if plan:
                         create_subscription(user_id, plan, external_ref)
@@ -7541,21 +8634,42 @@ async def handle_admin_reply_callback(update: Update, context: ContextTypes.DEFA
 
 # ============ FIXED KEYBOARD HELPER ============
 def add_cart_button_to_keyboard(keyboard: InlineKeyboardMarkup, token: str) -> InlineKeyboardMarkup:
+    """Insert Add-to-Cart paired with Cart on one row (2-col). Avoid duplicate full-width rows."""
     if not get_cart_enabled():
         return keyboard
-    
+
     if isinstance(keyboard.inline_keyboard, tuple):
         keyboard_rows = list(keyboard.inline_keyboard)
     else:
         keyboard_rows = keyboard.inline_keyboard.copy() if keyboard.inline_keyboard else []
-    
+
     cb = f"cart_add_{token}"
     if len(cb.encode("utf-8")) > 64:
         import hashlib
         h = hashlib.md5(str(token).encode("utf-8")).hexdigest()[:12]
         cb = f"ca_h_{h}"
-    keyboard_rows.insert(0, [InlineKeyboardButton(f"Add to Cart ➕", callback_data=cb)])
-    
+
+    # Already has an Add to Cart? skip
+    for row in keyboard_rows:
+        for btn in row:
+            data = getattr(btn, "callback_data", None) or ""
+            if str(data).startswith(("cart_add_", "ca_h_", "ca_")):
+                return InlineKeyboardMarkup(keyboard_rows)
+
+    add_btn = InlineKeyboardButton("🎥 Add to Cart", callback_data=cb)
+
+    # Prefer pairing with existing Cart button row
+    for i, row in enumerate(keyboard_rows):
+        texts = " ".join([(getattr(b, "text", "") or "") for b in row]).lower()
+        datas = " ".join([(getattr(b, "callback_data", "") or "") for b in row]).lower()
+        if "cart" in texts or "cart_view" in datas:
+            if len(row) == 1:
+                keyboard_rows[i] = [add_btn, row[0]]
+                return InlineKeyboardMarkup(keyboard_rows)
+            break
+
+    # Otherwise put Add to Cart on its own row at top (still clean)
+    keyboard_rows.insert(0, [add_btn])
     return InlineKeyboardMarkup(keyboard_rows)
 
 
@@ -7763,7 +8877,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         track_pending_payment(user_id, cart_ref)
         if payments_collection is not None:
             cart_tokens = [item['token'] for item in cart_items]
-            payments_collection.insert_one({"reference": cart_ref, "user_id": user_id, "cart_tokens": cart_tokens, "chat_id": query.message.chat.id, "amount": discounted_total, "status": "pending", "created_at": datetime.utcnow(), "payment_method": None, "auto_deliver": True, "is_subscription": False})
+            payments_collection.insert_one({"reference": cart_ref, "user_id": user_id, "cart_tokens": cart_tokens, "is_cart": True, "chat_id": query.message.chat.id, "amount": discounted_total, "status": "pending", "created_at": datetime.utcnow(), "payment_method": None, "auto_deliver": True, "is_subscription": False})
         
         items = []
         items.append({"label": "🛒 CHECKOUT", "value": ""})
@@ -7780,9 +8894,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             items.append({"label": f"💰 TOTAL:", "value": f"{total} KES"})
         
-        checkout_text = render_menu_for_user(user_id, "🛒 CHECKOUT", items)
+        checkout_text = render_menu_for_user(user_id, style_title("Checkout"), items)
         checkout_text = add_footer(checkout_text)
-        checkout_text += apply_premium_emojis(f"\n\n💳 Choose payment method:") + get_datetime_footer()
         
         auth_url = None
         if get_card_payment_setting():
@@ -8007,7 +9120,11 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if data.startswith("genre_"):
-        genre = data.replace("genre_", "")
+        genre = data.replace("genre_", "", 1)
+        # tolerate optional page suffix e.g. horror_0
+        if "_" in genre and genre.rsplit("_", 1)[-1].isdigit():
+            genre = genre.rsplit("_", 1)[0]
+        genre = genre.replace("_", " ").strip()
         try:
             context.user_data["awaiting_search"] = False
             await perform_search(update, context, genre, page=0)
@@ -8144,6 +9261,355 @@ Example: <code>Action</code> or <code>Horror</code> or <code>Furious</code>
         push_nav_state(context, "search_cancelled", cancel_text, cancel_kb)
         return
 
+    if data.startswith("pay_wallet_"):
+        if not get_wallet_enabled():
+            await query.answer("Wallet is disabled by admin. Use M-Pesa.", show_alert=True)
+            return
+        # pay_wallet_{ref}_{price}
+        parts = data.split("_")
+        if len(parts) < 4:
+            await query.answer("Invalid wallet payment.", show_alert=True)
+            return
+        price = int(parts[-1] or 0)
+        ref = "_".join(parts[2:-1])
+        bal = get_wallet_balance(user_id)
+        if bal < price:
+            await query.answer(f"Insufficient wallet balance ({bal} KES). Top up first.", show_alert=True)
+            topup_kb = InlineKeyboardMarkup([
+                [InlineKeyboardButton("💰 Top up Wallet", callback_data="wallet_topup")],
+                [InlineKeyboardButton("📱 Pay with M-Pesa instead", callback_data=f"stk_{ref}_{price}")],
+                [InlineKeyboardButton("◀️ Back", callback_data="back")],
+            ])
+            await edit_or_send_message(
+                query,
+                add_footer(f"💰 <b>Wallet Balance: {bal} KES</b>\n\nYou need <b>{price} KES</b>.\nTop up or pay with M-Pesa."),
+                reply_markup=topup_kb,
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        payment_record = payments_collection.find_one({"reference": ref}) if payments_collection is not None else None
+        if not payment_record:
+            await query.answer("Payment record not found.", show_alert=True)
+            return
+        ok = deduct_wallet_balance(user_id, price, reason="purchase", ref=ref)
+        if not ok:
+            await query.answer("Wallet deduction failed. Try again.", show_alert=True)
+            return
+        if payments_collection is not None:
+            payments_collection.update_one(
+                {"reference": ref},
+                {"$set": {"status": "success", "provider": "wallet", "completed_at": datetime.utcnow()}},
+            )
+        movie_token = payment_record.get("movie_token")
+        series_token = payment_record.get("series_token")
+        cart_tokens = payment_record.get("cart_tokens") or []
+        is_cart = bool(cart_tokens) or bool(payment_record.get("is_cart"))
+        is_subscription = bool(payment_record.get("is_subscription") or payment_record.get("type") == "subscription")
+        plan = payment_record.get("plan")
+        clear_pending_payment_tracker(user_id)
+        await query.answer("✅ Paid from wallet!", show_alert=False)
+        try:
+            if is_subscription and plan:
+                create_subscription(user_id, plan, ref)
+                await edit_or_send_message(query, add_footer(f"✅ <b>Paid from wallet!</b>\n\nSubscription activated."), parse_mode=ParseMode.HTML)
+            elif is_cart and cart_tokens:
+                await auto_deliver_cart(user_id, [{"token": t} for t in cart_tokens])
+                await edit_or_send_message(query, add_footer(f"✅ <b>Paid from wallet!</b>\n\nDelivering your cart…"), parse_mode=ParseMode.HTML)
+            elif series_token:
+                await auto_deliver_series(user_id, series_token)
+                await edit_or_send_message(query, add_footer(f"✅ <b>Paid from wallet!</b>\n\nDelivering collection…"), parse_mode=ParseMode.HTML)
+            elif movie_token:
+                await auto_deliver_movie(user_id, movie_token)
+                await edit_or_send_message(query, add_footer(f"✅ <b>Paid from wallet!</b>\n\nDelivering movie…"), parse_mode=ParseMode.HTML)
+            else:
+                await edit_or_send_message(query, add_footer("✅ Paid from wallet! Use /start to browse."), parse_mode=ParseMode.HTML)
+        except Exception as we:
+            logger.error(f"wallet deliver: {we}")
+            await edit_or_send_message(query, add_footer("✅ Payment taken from wallet. Use /mymovies if content did not arrive."), parse_mode=ParseMode.HTML)
+        return
+
+    if data == "cancel_my_pending":
+        summary = clear_user_all_pending(user_id, context)
+        try:
+            await query.answer("Cancelled")
+        except Exception:
+            pass
+        await edit_or_send_message(
+            query,
+            add_footer(
+                "✅ <b>Cancelled</b>\n\n"
+                "Pending phone / M-Pesa / wallet entry cleared.\n"
+                "Nothing will process from the old request.\n\n"
+                "Use /start when ready."
+            ),
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Home", callback_data="back")]]),
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    if data in ("op_continue_wallet", "op_cancel_wallet_continue"):
+        if data == "op_cancel_wallet_continue":
+            clear_user_all_pending(user_id, context)
+            try:
+                await query.answer("Wallet cancelled")
+            except Exception:
+                pass
+            # Resume whatever was stored
+            resume = context.user_data.pop("resume_after_wallet", None) or {}
+            tok = resume.get("movie_token")
+            if tok:
+                await show_movie_detail(update, context, tok)
+                return
+            await show_home(update, context, edit=True)
+            return
+        # Continue wallet
+        try:
+            await query.answer()
+        except Exception:
+            pass
+        context.user_data["awaiting_wallet_topup"] = True
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("❌ Cancel wallet", callback_data="cancel_my_pending")],
+        ])
+        await edit_or_send_message(
+            query,
+            add_footer(
+                f"💳 {style_title('Continue wallet top-up')}\n"
+                f"{style_sub('Send amount')} e.g. <code>50</code>\n"
+                f"{style_sub('Min')} {WALLET_MIN_TOPUP} KES"
+            ),
+            reply_markup=kb,
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    if data == "wallet_home":
+        if not get_wallet_enabled():
+            try:
+                await query.answer("Wallet is disabled by admin", show_alert=True)
+            except Exception:
+                pass
+            await edit_or_send_message(
+                query,
+                add_footer("💳 Wallet is currently <b>OFF</b>.\n\nUse Pay with M-Pesa on movie payments."),
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Home", callback_data="back")]]),
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        # Recover any paid top-ups that never credited (PayHero/Makamesco race)
+        try:
+            added = reconcile_uncradited_wallet_topups(user_id)
+            if added:
+                logger.info(f"wallet_home reconciled +{added} for user={user_id}")
+        except Exception as e:
+            logger.error(f"wallet reconcile: {e}")
+        bal = get_wallet_balance(user_id)
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("➕ Top up (min 10 KES)", callback_data="wallet_topup")],
+            [InlineKeyboardButton("🛒 Cart", callback_data="cart_view")],
+            [InlineKeyboardButton("◀️ Home", callback_data="back")],
+        ])
+        await edit_or_send_message(
+            query,
+            add_footer(
+                f"💳 {style_title('My Wallet')}\n"
+                f"{style_sub('Balance')}: {bal} KES\n"
+                f"{style_sub('Min top-up')}: {WALLET_MIN_TOPUP} KES\n"
+                f"💳 {style_sub('Bonus 20% from 100 KES+')}"
+            ),
+            reply_markup=kb,
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    if data == "wallet_topup":
+        if not get_wallet_enabled():
+            try:
+                await query.answer("Wallet is disabled", show_alert=True)
+            except Exception:
+                pass
+            return
+        # Conflict: user still in series part-selection
+        if context.user_data.get("awaiting_king3_parts") or context.user_data.get("king3_token"):
+            kb = InlineKeyboardMarkup([
+                [InlineKeyboardButton("✅ Continue series", callback_data="op_continue_series")],
+                [InlineKeyboardButton("❌ Cancel series → Top up", callback_data="op_cancel_series_topup")],
+            ])
+            await edit_or_send_message(
+                query,
+                add_footer(
+                    f"💳 {style_title('Active operation')}\n"
+                    f"{style_sub('You were selecting series parts.')}\n"
+                    f"{style_sub('Continue that, or cancel and top up wallet.')}"
+                ),
+                reply_markup=kb,
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        context.user_data["awaiting_wallet_topup"] = True
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="wallet_home")]])
+        await edit_or_send_message(
+            query,
+            add_footer(
+                f"💳 {style_title('Top up')}\n"
+                f"{style_sub('Min')} {WALLET_MIN_TOPUP} KES  ·  e.g. <code>50</code>\n"
+                f"💳 {style_sub('Bonus 20% from 100 KES+')}"
+            ),
+            reply_markup=kb,
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    if data == "op_continue_series":
+        tok = context.user_data.get("king3_token")
+        series_g = series_bundles_collection.find_one({"token": tok}) if (tok and series_bundles_collection is not None) else None
+        if series_g:
+            await show_king3_series_picker(update, context, series_g)
+        else:
+            await query.answer("Series expired — start again", show_alert=True)
+        return
+
+    if data == "op_cancel_series_topup":
+        context.user_data.pop("awaiting_king3_parts", None)
+        context.user_data.pop("king3_token", None)
+        context.user_data["awaiting_wallet_topup"] = True
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="wallet_home")]])
+        await edit_or_send_message(
+            query,
+            add_footer(
+                f"💳 {style_title('Top up')}\n"
+                f"{style_sub('Min')} {WALLET_MIN_TOPUP} KES  ·  e.g. <code>50</code>\n"
+                f"💳 {style_sub('Bonus 20% from 100 KES+')}"
+            ),
+            reply_markup=kb,
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    if data.startswith("category_"):
+        # category_{name}_{page}
+        parts = data.split("_")
+        page = 0
+        try:
+            page = int(parts[-1])
+            cat = "_".join(parts[1:-1]) or "requested"
+        except Exception:
+            cat = "requested"
+            page = 0
+        await browse_category_movies(update, context, category=cat, page=page)
+        return
+
+    if data.startswith("browse_series_"):
+        try:
+            page = int(data.split("_")[-1])
+        except Exception:
+            page = 0
+        await browse_series_page(update, context, page=page)
+        return
+
+    # --- King3 large-series picker ---
+    if data.startswith("k3grp_"):
+        # k3grp_{token}_{groupSize}
+        try:
+            rest = data[6:]
+            main_tok, gs_s = rest.rsplit("_", 1)
+            await show_king3_group_buttons(update, context, main_tok, int(gs_s))
+        except Exception as e:
+            logger.error(f"k3grp: {e}")
+            await query.answer("Error", show_alert=True)
+        return
+
+    if data.startswith("k3sel_"):
+        # k3sel_{token}_{start}_{end}
+        try:
+            rest = data[6:]
+            main_tok, s_s, e_s = rest.rsplit("_", 2)
+            start_p, end_p = int(s_s), int(e_s)
+            if start_p > end_p:
+                start_p, end_p = end_p, start_p
+            selected = list(range(start_p, end_p + 1))
+            series_g = series_bundles_collection.find_one({"token": main_tok}) if series_bundles_collection is not None else None
+            await deliver_free_parts_and_charge_paid(update, context, main_tok, selected, series=series_g)
+        except Exception as e:
+            logger.error(f"k3sel: {e}")
+            await query.answer("Error selecting parts", show_alert=True)
+        return
+
+    if data.startswith("series_open_"):
+        main_tok = data[len("series_open_"):]
+        series_g = series_bundles_collection.find_one({"token": main_tok}) if series_bundles_collection is not None else None
+        if not series_g:
+            await query.answer("Series not found", show_alert=True)
+            return
+        # Large interactive series → king3 picker; else open get-all / parts flow
+        mode = (series_g.get("post_mode") or "parts")
+        if mode in ("interactive", "king3") or int(series_g.get("total_parts") or series_g.get("episode_count") or 0) > 20:
+            await show_king3_series_picker(update, context, series_g)
+        else:
+            # Channel-style: open as series start (get all / parts)
+            await show_king3_series_picker(update, context, series_g)
+        return
+
+    if data.startswith("k3all_"):
+        main_tok = data[6:]
+        series_g = series_bundles_collection.find_one({"token": main_tok}) if series_bundles_collection is not None else None
+        if not series_g:
+            await query.answer("Series not found", show_alert=True)
+            return
+        # Full series payment via existing get-all flow: reuse series token start path
+        context.user_data.pop("awaiting_king3_parts", None)
+        # Build payment for full series
+        price = int(series_g.get("price") or 0)
+        ref = f"sr_{secrets.token_hex(4)}"
+        track_pending_payment(user_id, ref)
+        if payments_collection is not None:
+            payments_collection.insert_one({
+                "reference": ref, "user_id": user_id, "series_token": main_tok,
+                "chat_id": query.message.chat_id if query.message else user_id,
+                "amount": price, "status": "pending", "created_at": datetime.utcnow(),
+                "auto_deliver": True,
+            })
+        poster = series_g.get("poster_file_id") or series_g.get("poster_url") or ""
+        caption = add_footer(apply_premium_emojis(
+            f"🎥 {style_title(str(series_g.get('title') or 'Series'))}\n"
+            f"🎯 {style_title('Get All Once')}\n"
+            f"{style_sub('Parts')}: {series_g.get('total_parts') or series_g.get('episode_count') or '?'}\n"
+            f"{style_sub('Pay')}: {price} KES"
+        ))
+        plans = get_subscription_plans()
+        kb = build_payment_keyboard(None, ref, price, user_id, plans, include_subs=False)
+        try:
+            if poster:
+                await send_html_safe(context.bot, query.message.chat_id, caption, reply_markup=kb, photo=poster)
+            else:
+                await edit_or_send_message(query, caption, reply_markup=kb, parse_mode=ParseMode.HTML)
+        except Exception as e:
+            logger.error(f"k3all: {e}")
+            await edit_or_send_message(query, caption, reply_markup=kb, parse_mode=ParseMode.HTML)
+        return
+
+    if data.startswith("k3type_"):
+        main_tok = data[7:]
+        context.user_data["king3_token"] = main_tok
+        context.user_data["awaiting_king3_parts"] = True
+        await edit_or_send_message(
+            query,
+            add_footer(
+                f"✏️ {style_title('Type parts')}\n"
+                f"{style_sub('e.g.')} <code>1,2,3</code>  ·  <code>1-40</code>  ·  <code>2-7,10</code>"
+            ),
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Back", callback_data=f"k3back_{main_tok}")]]),
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    if data.startswith("k3back_"):
+        main_tok = data[7:]
+        series_g = series_bundles_collection.find_one({"token": main_tok}) if series_bundles_collection is not None else None
+        if series_g:
+            await show_king3_series_picker(update, context, series_g)
+        return
+
     if data.startswith("stk_"):
         parts = data.split("_")
         if len(parts) < 3:
@@ -8151,6 +9617,11 @@ Example: <code>Action</code> or <code>Horror</code> or <code>Furious</code>
             return
         price = parts[-1]
         ref = "_".join(parts[1:-1])
+        # Movie / content STK must never continue a wallet top-up session
+        context.user_data.pop("awaiting_wallet_topup", None)
+        context.user_data.pop("pending_wallet_topup_ref", None)
+        context.user_data.pop("pending_wallet_topup_amount", None)
+        context.user_data["awaiting_phone"] = True
         track_pending_payment(user_id, ref)
         payment_record = payments_collection.find_one({"reference": ref}) if payments_collection is not None else None
         if not payment_record:
@@ -8183,6 +9654,9 @@ Example: <code>Action</code> or <code>Horror</code> or <code>Furious</code>
                         "is_subscription": is_subscription,
                         "plan": plan,
                         "provider": active_gw,
+                        # CRITICAL: clear any leftover wallet-topup flag from previous session
+                        "is_wallet_topup": False,
+                        "type": "content",
                         "created_at": datetime.utcnow()
                     }},
                     upsert=True
@@ -8240,13 +9714,10 @@ Example: <code>Action</code> or <code>Horror</code> or <code>Furious</code>
         track_pending_payment(user_id, sub_ref)
         if payments_collection is not None:
             payments_collection.insert_one({"reference": sub_ref, "user_id": user_id, "plan": plan, "chat_id": query.message.chat.id, "amount": plan_info["price"], "status": "pending", "created_at": datetime.utcnow(), "type": "subscription", "is_subscription": True})
-        payment_text = add_footer(f"""🌴 <b>{plan_info['name']}</b>
-
-📅 Duration: {plan_info['days']} days
-💰 Price: <b>{plan_info['price']} KES</b>
-
-🔥 Get unlimited access to ALL movies!
-""" + apply_premium_emojis("💳 Choose payment method:") + get_datetime_footer())
+        payment_text = add_footer(apply_premium_emojis(
+            f"🌴 {style_title(plan_info['name'])}\n"
+            f"{style_sub('Days')}: {plan_info['days']}  ·  {style_sub('Pay')}: {plan_info['price']} KES"
+        ))
         auth_url, _ = initialize_paystack_payment(email=f"user{user_id}@telegram.bot", amount_kes=plan_info["price"], reference=sub_ref, metadata={"user_id": user_id, "plan": plan, "chat_id": update.effective_chat.id, "is_subscription": True}, plan=plan)
         keyboard = build_payment_keyboard(auth_url, sub_ref, plan_info["price"], user_id, plans)
         await edit_or_send_message(query, payment_text, reply_markup=keyboard, parse_mode=ParseMode.HTML)
@@ -8269,7 +9740,7 @@ Example: <code>Action</code> or <code>Horror</code> or <code>Furious</code>
         if is_payhero:
             if pending_payhero_collection is not None:
                 payhero_ref = f"phsub_{user_id}_{secrets.token_hex(4)}"
-                pending_payhero_collection.update_one({"user_id": user_id}, {"$set": {"reference": ref, "payhero_ref": payhero_ref, "price": int(price), "status": "awaiting_phone", "is_subscription": True, "plan": plan, "created_at": datetime.utcnow()}}, upsert=True)
+                pending_payhero_collection.update_one({"user_id": user_id}, {"$set": {"reference": ref, "payhero_ref": payhero_ref, "price": int(price), "status": "awaiting_phone", "is_subscription": True, "plan": plan, "is_wallet_topup": False, "type": "subscription", "movie_token": None, "series_token": None, "cart_tokens": [], "is_cart": False, "created_at": datetime.utcnow()}}, upsert=True)
         else:
             if pending_stk_collection is not None:
                 stk_ref = f"stk_{ref}_{secrets.token_hex(4)}"
@@ -8756,6 +10227,10 @@ Example: <code>Action</code> or <code>Horror</code> or <code>Furious</code>
                     "price": pay_total, "amount": pay_total, "is_cart": True,
                     "cart_tokens": page_tokens, "status": "awaiting_phone",
                     "provider": get_active_payment_gateway(),
+                    "is_wallet_topup": False,
+                    "type": "content",
+                    "movie_token": None,
+                    "series_token": None,
                     "created_at": datetime.utcnow(),
                 }},
                 upsert=True,
@@ -8966,6 +10441,92 @@ async def handle_phone_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
     phone = (update.message.text or "").strip()
     context.user_data.pop("phone_input_handled", None)
     await human_action(context, update.effective_chat.id, ChatAction.TYPING)
+
+    # King3: user typed part numbers e.g. 1,2,3 or 1-40
+    if context.user_data.get("awaiting_king3_parts"):
+        main_tok = context.user_data.get("king3_token")
+        if main_tok and phone and not phone.startswith("/"):
+            # Don't steal pure phone numbers meant for STK if looks like mpesa
+            looks_phone = bool(re.match(r"^(\+?254|0)\d{8,10}$", re.sub(r"\s", "", phone)))
+            if not looks_phone:
+                series_g = series_bundles_collection.find_one({"token": main_tok}) if series_bundles_collection is not None else None
+                max_p = int((series_g or {}).get("total_parts") or (series_g or {}).get("episode_count") or 9999)
+                selected = parse_part_selection_text(phone, max_part=max_p)
+                if selected:
+                    context.user_data.pop("awaiting_king3_parts", None)
+                    await deliver_free_parts_and_charge_paid(update, context, main_tok, selected, series=series_g)
+                    return
+                else:
+                    await update.message.reply_text(
+                        add_footer(f"❌ {style_sub('Try')} <code>1,2,3</code> · <code>1-40</code>"),
+                        parse_mode=ParseMode.HTML,
+                    )
+                    return
+
+    # Wallet top-up amount entry
+    if context.user_data.get("awaiting_wallet_topup"):
+        context.user_data.pop("awaiting_wallet_topup", None)
+        try:
+            amount = int(re.sub(r"[^\d]", "", phone) or "0")
+        except Exception:
+            amount = 0
+        if amount < WALLET_MIN_TOPUP:
+            await update.message.reply_text(
+                add_footer(f"❌ {style_sub('Min')} {WALLET_MIN_TOPUP} KES"),
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        # Create pending payment for wallet top-up then ask M-Pesa number
+        ref = f"wtop_{user.id}_{secrets.token_hex(4)}"
+        if payments_collection is not None:
+            payments_collection.insert_one({
+                "reference": ref,
+                "user_id": user.id,
+                "amount": amount,
+                "status": "pending",
+                "type": "wallet_topup",
+                "is_wallet_topup": True,
+                "created_at": datetime.utcnow(),
+            })
+        context.user_data["pending_wallet_topup_ref"] = ref
+        context.user_data["pending_wallet_topup_amount"] = amount
+        track_pending_payment(user.id, ref)
+        active_gw = get_active_payment_gateway()
+        if pending_payhero_collection is not None:
+            pending_payhero_collection.update_one(
+                {"user_id": user.id},
+                {"$set": {
+                    "reference": ref,
+                    "payhero_ref": ref,
+                    "price": amount,
+                    "amount": amount,
+                    "status": "awaiting_phone",
+                    "provider": active_gw,
+                    "is_wallet_topup": True,
+                    "type": "wallet_topup",
+                    # Clear content fields so this cannot deliver a movie by mistake
+                    "movie_token": None,
+                    "series_token": None,
+                    "cart_tokens": [],
+                    "is_cart": False,
+                    "is_subscription": False,
+                    "plan": None,
+                    "chat_id": user.id,
+                    "created_at": datetime.utcnow(),
+                }},
+                upsert=True,
+            )
+        await update.message.reply_text(
+            add_footer(build_mpesa_prompt_text(
+                amount,
+                extra_lines=[f"💰 Adding {amount} KES to your wallet"],
+                user_id=user.id,
+                for_wallet_topup=True,
+            )),
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
     try:
         if await handle_pending_payment_phone_input(update, context):
             return
@@ -9058,13 +10619,17 @@ async def handle_phone_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
     carrier = result.get('carrier', 'Unknown')
     provider_display = "M-Pesa" if result.get('provider') == 'mpesa' else "Airtel Money"
     prompt_name = PAYMENT_PROMPT_NAME or "payment"
-    mini = add_footer(render_menu_for_user(user.id, "📲 M-Pesa Prompt Sent", [
+    is_wtop = is_wallet_topup_payment(reference=pending.get("reference"), pending=pending)
+    _stk_items = [
         {"label": "Phone", "value": formatted_phone},
         {"label": "Amount", "value": f"{pending['price']} KES"},
-        {"label": "", "value": ""},
-        {"label": "Enter your M-Pesa PIN on the phone prompt to complete.", "value": ""},
-        {"label": "Content delivers instantly after confirmation.", "value": ""},
-    ]))
+        {"label": "Enter M-Pesa PIN on phone", "value": ""},
+    ]
+    if not is_wtop:
+        _stk_items.append({"label": "Content delivers after confirmation", "value": ""})
+    else:
+        _stk_items.append({"label": "Funds added to wallet after confirmation", "value": ""})
+    mini = add_footer(render_menu_for_user(user.id, "📲 M-Pesa Prompt Sent", _stk_items))
     await update.message.reply_text(
         mini,
         reply_markup=build_back_keyboard("back"),
@@ -9166,24 +10731,45 @@ async def handle_payhero_phone_input(update: Update, context: ContextTypes.DEFAU
         )
         payment_method = "payhero"
     if error:
-        await update.message.reply_text(add_footer(f"❌ <b>Payment Error:</b> {error}"), reply_markup=build_back_keyboard("back"), parse_mode=ParseMode.HTML)
+        # Keep awaiting_phone so user can retype another number; offer cancel
+        context.user_data["awaiting_phone"] = True
+        err_kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🔄 Try again (send number)", callback_data="back")],
+            [InlineKeyboardButton("❌ Cancel payment", callback_data="cancel_my_pending")],
+        ])
+        await update.message.reply_text(
+            add_footer(
+                f"❌ <b>Payment Error</b>\n\n{escape_html(str(error))}\n\n"
+                f"📱 Send another M-Pesa number (e.g. <code>07XX XXX XXX</code>)\n"
+                f"or tap <b>Cancel</b> / send /cancel"
+            ),
+            reply_markup=err_kb,
+            parse_mode=ParseMode.HTML,
+        )
         return
     checkout_id = (result or {}).get('checkout_request_id', '') or (result or {}).get('reference', '')
     pending_payhero_collection.update_one({"user_id": user.id}, {"$set": {"status": "stk_sent", "phone": formatted_phone, "checkout_request_id": checkout_id, "channel_id": (result or {}).get('channel_id'), "provider": provider, "sent_at": datetime.utcnow()}})
     context.user_data["phone_input_handled"] = True
+    context.user_data["awaiting_phone"] = False
     prompt_name = PAYMENT_PROMPT_NAME or "payment"
-    # Minimal clean prompt as requested
+    is_wtop = is_wallet_topup_payment(reference=pending.get("reference"), pending=pending)
     stk_items = [
         {"label": "Phone", "value": formatted_phone},
         {"label": "Amount", "value": f"{price} KES"},
-        {"label": "", "value": ""},
-        {"label": "Enter your M-Pesa PIN on the prompt to complete payment.", "value": ""},
-        {"label": "Content delivers instantly after confirmation.", "value": ""},
+        {"label": "Enter M-Pesa PIN on your phone now", "value": ""},
     ]
+    if is_wtop:
+        stk_items.append({"label": "Funds added to wallet after confirmation", "value": ""})
+    else:
+        stk_items.append({"label": "Content delivers after confirmation", "value": ""})
+    stk_items.append({"label": "No prompt?", "value": "Send /cancel then try again"})
     stk_text = render_menu_for_user(user.id, "📲 M-Pesa Prompt Sent", stk_items)
     await update.message.reply_text(
         add_footer(stk_text),
-        reply_markup=build_back_keyboard("back"),
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("❌ Cancel if no prompt", callback_data="cancel_my_pending")],
+            [InlineKeyboardButton("◀️ Back", callback_data="back")],
+        ]),
         parse_mode=ParseMode.HTML
     )
     if payments_collection is not None:
@@ -9600,6 +11186,31 @@ async def deliver_all_my_movies(update: Update, context: ContextTypes.DEFAULT_TY
     completion_text += f"\n\n🔥 Enjoy watching!"
     await context.bot.send_message(chat_id=user_id, text=completion_text, reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(f"🎬 ʙʀᴏᴡꜱᴇ ᴀʟʟ ᴍᴏᴠɪᴇꜱ", callback_data="watch_all_movies_0")], [InlineKeyboardButton(f"🌼 ᴍᴏʀᴇ ᴍᴏᴠɪᴇꜱ", callback_data="more_movies")], [InlineKeyboardButton(f"◀ ʙᴀᴄᴋ", callback_data="back")]]), parse_mode=ParseMode.HTML)
 
+async def wallet_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """ /wallet — show balance and top-up option """
+    user = update.effective_user
+    track_user_bg(user.id, user.username, user.first_name, user.last_name)
+    if not get_wallet_enabled():
+        await reply_html_safe(
+            update.message,
+            add_footer("💳 Wallet is currently <b>OFF</b>.\n\nUse <b>Pay with M-Pesa</b> on movies."),
+        )
+        return
+    bal = get_wallet_balance(user.id)
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("➕ Top up (min 10 KES)", callback_data="wallet_topup")],
+        [InlineKeyboardButton("🛒 Cart", callback_data="cart_view")],
+        [InlineKeyboardButton("◀️ Home", callback_data="back")],
+    ])
+    text = add_footer(
+        f"💳 {style_title('My Wallet')}\n"
+        f"{style_sub('Balance')}: {bal} KES\n"
+        f"{style_sub('Min top-up')}: {WALLET_MIN_TOPUP} KES\n"
+        f"💳 {style_sub('Bonus 20% from 100 KES+')}"
+    )
+    await reply_html_safe(update.message, text, reply_markup=kb)
+
+
 async def cart_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     track_user_bg(user.id, user.username, user.first_name, user.last_name)
@@ -9713,7 +11324,7 @@ async def show_movie_detail(update: Update, context: ContextTypes.DEFAULT_TYPE, 
             
             bundle_text = render_menu_for_user(user_id, "📦 BUNDLE DETAILS", items)
             bundle_text = add_footer(bundle_text)
-            bundle_text += apply_premium_emojis(f"\n\n💳 Choose payment method:") + get_datetime_footer()
+            bundle_text += ""
             
             ref = f"sr_{secrets.token_hex(4)}"
             if payments_collection is not None:
@@ -9721,7 +11332,7 @@ async def show_movie_detail(update: Update, context: ContextTypes.DEFAULT_TYPE, 
                 asyncio.create_task(asyncio.to_thread(payments_collection.insert_one, _pay_doc))
             auth_url = None
             plans = get_subscription_plans()
-            keyboard = build_payment_keyboard(auth_url, ref, price, user_id, plans)
+            keyboard = build_payment_keyboard(auth_url, ref, price, user_id, plans, movie_token=movie_token)
             if get_cart_enabled():
                 keyboard = add_cart_button_to_keyboard(keyboard, movie_token)
             _eps = (series.get('episodes') or [])[:21]
@@ -9755,7 +11366,7 @@ async def show_movie_detail(update: Update, context: ContextTypes.DEFAULT_TYPE, 
                 if not url:
                     return
                 try:
-                    new_kb = build_payment_keyboard(url, _ref, _price, _uid, _plans)
+                    new_kb = build_payment_keyboard(url, _ref, _price, _uid, _plans, movie_token=_tk)
                     if get_cart_enabled():
                         new_kb = add_cart_button_to_keyboard(new_kb, _tk)
                     await context.bot.edit_message_reply_markup(chat_id=_chat, message_id=_message.message_id, reply_markup=new_kb)
@@ -9769,7 +11380,12 @@ async def show_movie_detail(update: Update, context: ContextTypes.DEFAULT_TYPE, 
         err_text = add_footer(f"❌ Movie not found.")
         err_kb = build_back_keyboard("back")
         if query:
-            await query.edit_message_text(err_text, reply_markup=err_kb)
+            try:
+                await query.edit_message_text(err_text, reply_markup=err_kb)
+            except Exception:
+                await context.bot.send_message(chat_id=user_id, text=err_text, reply_markup=err_kb, parse_mode=ParseMode.HTML)
+        else:
+            await context.bot.send_message(chat_id=user_id, text=err_text, reply_markup=err_kb, parse_mode=ParseMode.HTML)
         return
     has_sub, sub_type, expiry, used, max_movies = await run_in_thread(has_active_subscription, user.id)
     price = movie.get('price', get_default_price())
@@ -9791,13 +11407,43 @@ async def show_movie_detail(update: Update, context: ContextTypes.DEFAULT_TYPE, 
         _pay_doc = {"reference": ref, "user_id": user_id, "movie_token": movie_token, "chat_id": query.message.chat.id if query else update.effective_chat.id, "amount": price, "status": "pending", "created_at": datetime.utcnow(), "payment_method": None, "auto_deliver": True, "is_subscription": False}
         asyncio.create_task(asyncio.to_thread(payments_collection.insert_one, _pay_doc))
     
+    def _pretty_category(raw):
+        c = (raw or "movie").strip().lower().replace("_", " ").replace("-", " ")
+        if c in ("requested", "most requested", "mostrequested"):
+            return "Most Requested"
+        if c in ("trending", "trend"):
+            return "Trending"
+        if c in ("series",):
+            return "Series"
+        if c in ("anime",):
+            return "Anime"
+        if c in ("documentary", "doc"):
+            return "Documentary"
+        if c in ("movie", "movies"):
+            return "Movie"
+        return (raw or "Movie").strip().title()
+
+    # Full movie information — never truncate the main title for the detail card
+    full_title = (movie.get('title') or movie.get('button_title') or 'Movie').strip()
     items = []
-    items.append({"label": "🎬 Title:", "value": clean_movie_title_for_button(movie['title'])})
-    desc = movie.get('description', '')
+    items.append({"label": "🎬 Title::", "value": style_title(full_title)})
+    # Secondary short title / quality / year if present
+    for _extra_key, _extra_label in (
+        ("quality", "📺 Quality::"),
+        ("year", "📅 Year::"),
+        ("language", "🗣 Language::"),
+        ("audio", "🔊 Audio::"),
+        ("size", "📦 Size::"),
+    ):
+        _ev = movie.get(_extra_key)
+        if _ev:
+            items.append({"label": _extra_label, "value": style_sub(str(_ev))})
+    desc = (movie.get('description') or movie.get('caption') or movie.get('synopsis') or '').strip()
     if desc:
-        items.append({"label": "📝 Desc:", "value": desc[:40]})
-    items.append({"label": "💳 Price:", "value": f"{price} KES" if price > 0 else "FREE 🎁"})
-    items.append({"label": "🏷️ Category:", "value": movie.get('category', 'movie').title()})
+        # Keep description readable; Telegram caption limit ~1024 with photo
+        items.append({"label": "📝 Desc::", "value": style_sub(str(desc)[:400])})
+    items.append({"label": "💳 Price::", "value": style_title(f"{price} KES") if price > 0 else style_title("FREE 🎁")})
+    items.append({"label": "🏷️ Category::", "value": style_sub(_pretty_category(movie.get('category', 'movie')))})
     _mv_eps = movie.get('episodes', []) or []
     if _mv_eps:
         items.append({"label": "🎬 Movies inside:", "value": ""})
@@ -9814,15 +11460,17 @@ async def show_movie_detail(update: Update, context: ContextTypes.DEFAULT_TYPE, 
                         pass
             if (not _et) or re.fullmatch(r"\d+", str(_et)):
                 _et = f"Part {_i}"
-            _et = clean_movie_title_for_button(_et, max_len=40)
+            # Keep more of part titles in the detail card
+            if len(_et) > 60:
+                _et = _et[:57] + "..."
             items.append({"label": f"   {_i}. {_et}", "value": ""})
     
-    caption = render_menu_for_user(user_id, "🎦 𝐌𝐨𝐯𝐢𝐞 𝐈𝐧𝐟𝐨𝐫𝐦𝐚𝐭𝐢𝐨𝐧", items)
+    caption = render_menu_for_user(user_id, style_title("»» 🎬 Movie Information ««"), items)
     caption = add_footer(caption)
-    caption += apply_premium_emojis(f"\n\n💳 ᴄʜᴏᴏꜱᴇ ᴘᴀʏᴍᴇɴᴛ ᴍᴇᴛʜᴏᴅ:") + get_datetime_footer()
+    caption += apply_premium_emojis(f"\n\n💳 Choose payment method:") + get_datetime_footer()
     
     auth_url = None
-    keyboard = build_payment_keyboard(auth_url, ref, price, user_id, plans)
+    keyboard = build_payment_keyboard(auth_url, ref, price, user_id, plans, movie_token=movie_token)
     if get_cart_enabled():
         keyboard = add_cart_button_to_keyboard(keyboard, movie_token)
     reply_markup = keyboard
@@ -9838,25 +11486,76 @@ async def show_movie_detail(update: Update, context: ContextTypes.DEFAULT_TYPE, 
             photo_ref = await resolve_safe_photo(context.bot, poster_file_id, poster_url, context="movie_detail")
         except Exception:
             photo_ref = None
+        # Extra fallbacks so poster almost never fails
+        if photo_ref is None and poster_file_id:
+            photo_ref = poster_file_id
+        if photo_ref is None and poster_url and str(poster_url).startswith(("http://", "https://", "data:")):
+            photo_ref = poster_url
+        sent_message = None
         if photo_ref is not None:
             try:
-                await query.message.delete()
+                try:
+                    await query.message.delete()
+                except Exception:
+                    pass
                 sent_message = await send_html_safe(context.bot, user_id, caption, reply_markup=reply_markup, photo=photo_ref)
             except Exception as e:
-                logger.error(f"Failed to send poster in show_movie_detail: {e}")
+                logger.warning(f"poster send failed ({e}); retry alternate sources")
                 sent_message = None
-        if sent_message is None and photo_ref is not None:
-            # Resolved ref failed at send time (race / revoked) — text card, NO blank image
+                for alt in (poster_file_id, poster_url):
+                    if not alt or alt == photo_ref:
+                        continue
+                    try:
+                        sent_message = await send_html_safe(context.bot, user_id, caption, reply_markup=reply_markup, photo=alt)
+                        if sent_message:
+                            break
+                    except Exception:
+                        continue
+        if sent_message is None:
             try:
-                await query.message.delete()
+                try:
+                    await query.message.delete()
+                except Exception:
+                    pass
             except Exception:
                 pass
-            sent_message = await context.bot.send_message(chat_id=user_id, text=caption, reply_markup=reply_markup, parse_mode=ParseMode.HTML)
-        elif sent_message is None:
             try:
-                sent_message = await query.edit_message_text(caption, reply_markup=reply_markup, parse_mode=ParseMode.HTML)
+                sent_message = await context.bot.send_message(chat_id=user_id, text=caption, reply_markup=reply_markup, parse_mode=ParseMode.HTML)
             except Exception:
-                sent_message = await query.message.reply_text(caption, reply_markup=reply_markup, parse_mode=ParseMode.HTML)
+                try:
+                    sent_message = await query.edit_message_text(caption, reply_markup=reply_markup, parse_mode=ParseMode.HTML)
+                except Exception:
+                    try:
+                        sent_message = await query.message.reply_text(caption, reply_markup=reply_markup, parse_mode=ParseMode.HTML)
+                    except Exception:
+                        sent_message = None
+    else:
+        # /start?token=… or any path without a callback query — still show full movie card
+        photo_ref = None
+        try:
+            photo_ref = await resolve_safe_photo(context.bot, poster_file_id, poster_url, context="movie_detail_start")
+        except Exception:
+            photo_ref = None
+        if photo_ref is None and poster_file_id:
+            photo_ref = poster_file_id
+        if photo_ref is None and poster_url and str(poster_url).startswith(("http://", "https://", "data:")):
+            photo_ref = poster_url
+        chat_id = update.effective_chat.id
+        if photo_ref is not None:
+            try:
+                sent_message = await send_html_safe(context.bot, chat_id, caption, reply_markup=reply_markup, photo=photo_ref)
+            except Exception as e:
+                logger.warning(f"start-token poster send failed: {e}")
+                sent_message = None
+        if sent_message is None:
+            try:
+                sent_message = await send_html_safe(context.bot, chat_id, caption, reply_markup=reply_markup)
+            except Exception:
+                try:
+                    sent_message = await context.bot.send_message(chat_id=chat_id, text=strip_premium_emojis(caption or "")[:4000], reply_markup=reply_markup)
+                except Exception as e2:
+                    logger.error(f"start-token movie detail send failed: {e2}")
+                    sent_message = None
 
     async def _attach_smd_card(_ref=ref, _price=price, _tk=movie_token, _uid=user_id, _plans=plans, _chat=query.message.chat.id if query else update.effective_chat.id, _msg=sent_message):
         try:
@@ -9866,7 +11565,7 @@ async def show_movie_detail(update: Update, context: ContextTypes.DEFAULT_TYPE, 
         if not url or _msg is None:
             return
         try:
-            new_kb = build_payment_keyboard(url, _ref, _price, _uid, _plans)
+            new_kb = build_payment_keyboard(url, _ref, _price, _uid, _plans, movie_token=_tk)
             if get_cart_enabled():
                 new_kb = add_cart_button_to_keyboard(new_kb, _tk)
             await context.bot.edit_message_reply_markup(chat_id=_chat, message_id=_msg.message_id, reply_markup=new_kb)
@@ -10716,7 +12415,7 @@ async def upload_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if admin.id not in ADMIN_IDS:
         await update.message.reply_text(f"❌ You are not authorized.")
         return
-    
+    context.user_data["upload_category"] = "movie"
     keyboard = InlineKeyboardMarkup([
         [InlineKeyboardButton("💰 0 KES (FREE)", callback_data="upload_price_0")],
         [InlineKeyboardButton("💰 10 KES", callback_data="upload_price_10")],
@@ -10727,6 +12426,48 @@ async def upload_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     await update.message.reply_text(f"📷 <b>Movie Upload</b>\n\n<b>Select the price for all movies:</b>\n• 0 KES (FREE)\n• 10 KES\n• 20 KES\n• Send Your Price — Enter any amount\n• Default Price — Use bot default\n\nAfter selecting, send posters and movies using the normal upload flow.", reply_markup=keyboard, parse_mode=ParseMode.HTML)
     
+    context.user_data["upload_price_selected"] = False
+
+
+async def uploadtrending_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Same as /upload but category=trending."""
+    admin = update.effective_user
+    if admin.id not in ADMIN_IDS:
+        await update.message.reply_text("❌ You are not authorized.")
+        return
+    context.user_data["upload_category"] = "trending"
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("💰 0 KES (FREE)", callback_data="upload_price_0")],
+        [InlineKeyboardButton("💰 10 KES", callback_data="upload_price_10")],
+        [InlineKeyboardButton("💰 20 KES", callback_data="upload_price_20")],
+        [InlineKeyboardButton("💰 Send Your Price", callback_data="upload_price_custom")],
+        [InlineKeyboardButton("💰 Default Price", callback_data="upload_price_default")]
+    ])
+    await update.message.reply_text(
+        "🔥 <b>Upload Trending</b>\n\nMovies go to category <b>trending</b>.\nSelect price, then poster (caption = title) + video.",
+        reply_markup=keyboard, parse_mode=ParseMode.HTML,
+    )
+    context.user_data["upload_price_selected"] = False
+
+
+async def uploadrequested_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Same as /upload but category=requested (most requested)."""
+    admin = update.effective_user
+    if admin.id not in ADMIN_IDS:
+        await update.message.reply_text("❌ You are not authorized.")
+        return
+    context.user_data["upload_category"] = "requested"
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("💰 0 KES (FREE)", callback_data="upload_price_0")],
+        [InlineKeyboardButton("💰 10 KES", callback_data="upload_price_10")],
+        [InlineKeyboardButton("💰 20 KES", callback_data="upload_price_20")],
+        [InlineKeyboardButton("💰 Send Your Price", callback_data="upload_price_custom")],
+        [InlineKeyboardButton("💰 Default Price", callback_data="upload_price_default")]
+    ])
+    await update.message.reply_text(
+        "⭐ <b>Upload Most Requested</b>\n\nMovies go to category <b>requested</b>.\nSelect price, then poster (caption = title) + video.",
+        reply_markup=keyboard, parse_mode=ParseMode.HTML,
+    )
     context.user_data["upload_price_selected"] = False
 
 async def handle_upload_price_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -10743,31 +12484,37 @@ async def handle_upload_price_callback(update: Update, context: ContextTypes.DEF
     if data == "upload_price_0":
         context.user_data["upload_price"] = 0
         context.user_data["upload_price_selected"] = True
-        await query.edit_message_text(f"✅ Price set to <b>0 KES (FREE)</b>!\n\nNow send a <b>poster photo</b> with the movie title as the caption.\nThen send the <b>movie file</b> (video or document).\nRepeat for as many movies as you want.\n\nWhen done, type <code>/complete</code> to finalize.", parse_mode=ParseMode.HTML)
+        cat = context.user_data.get("upload_category") or "movie"
+        await query.edit_message_text(f"✅ Price set to <b>0 KES (FREE)</b>!\n\nCategory: <b>{cat}</b>\nSend poster (title caption) + video.\nWhen done: <code>/complete</code>", parse_mode=ParseMode.HTML)
         _clear_upload_state(admin.id, context)
         context.user_data["upload_mode"] = True
         context.user_data["upload_step"] = "poster"
-        context.user_data["upload_data"] = {"movies": [], "price": 0, "category": "movie"}
+        context.user_data["upload_category"] = cat
+        context.user_data["upload_data"] = {"movies": [], "price": 0, "category": cat}
         return
     
     elif data == "upload_price_10":
         context.user_data["upload_price"] = 10
         context.user_data["upload_price_selected"] = True
-        await query.edit_message_text(f"✅ Price set to <b>10 KES</b>!\n\nNow send a <b>poster photo</b> with the movie title as the caption.\nThen send the <b>movie file</b> (video or document).\nRepeat for as many movies as you want.\n\nWhen done, type <code>/complete</code> to finalize.", parse_mode=ParseMode.HTML)
+        cat = context.user_data.get("upload_category") or "movie"
+        await query.edit_message_text(f"✅ Price set to <b>10 KES</b>!\n\nCategory: <b>{cat}</b>\nSend poster (title caption) + video.\nWhen done: <code>/complete</code>", parse_mode=ParseMode.HTML)
         _clear_upload_state(admin.id, context)
         context.user_data["upload_mode"] = True
         context.user_data["upload_step"] = "poster"
-        context.user_data["upload_data"] = {"movies": [], "price": 10, "category": "movie"}
+        context.user_data["upload_category"] = cat
+        context.user_data["upload_data"] = {"movies": [], "price": 10, "category": cat}
         return
     
     elif data == "upload_price_20":
         context.user_data["upload_price"] = 20
         context.user_data["upload_price_selected"] = True
-        await query.edit_message_text(f"✅ Price set to <b>20 KES</b>!\n\nNow send a <b>poster photo</b> with the movie title as the caption.\nThen send the <b>movie file</b> (video or document).\nRepeat for as many movies as you want.\n\nWhen done, type <code>/complete</code> to finalize.", parse_mode=ParseMode.HTML)
+        cat = context.user_data.get("upload_category") or "movie"
+        await query.edit_message_text(f"✅ Price set to <b>20 KES</b>!\n\nCategory: <b>{cat}</b>\nSend poster (title caption) + video.\nWhen done: <code>/complete</code>", parse_mode=ParseMode.HTML)
         _clear_upload_state(admin.id, context)
         context.user_data["upload_mode"] = True
         context.user_data["upload_step"] = "poster"
-        context.user_data["upload_data"] = {"movies": [], "price": 20, "category": "movie"}
+        context.user_data["upload_category"] = cat
+        context.user_data["upload_data"] = {"movies": [], "price": 20, "category": cat}
         return
     
     elif data == "upload_price_custom":
@@ -10779,11 +12526,13 @@ async def handle_upload_price_callback(update: Update, context: ContextTypes.DEF
         price = get_default_price()
         context.user_data["upload_price"] = price
         context.user_data["upload_price_selected"] = True
-        await query.edit_message_text(f"✅ Price set to default: <b>{price} KES</b>!\n\nNow send a <b>poster photo</b> with the movie title as the caption.\nThen send the <b>movie file</b> (video or document).\nRepeat for as many movies as you want.\n\nWhen done, type <code>/complete</code> to finalize.", parse_mode=ParseMode.HTML)
+        cat = context.user_data.get("upload_category") or "movie"
+        await query.edit_message_text(f"✅ Price set to default: <b>{price} KES</b>!\n\nCategory: <b>{cat}</b>\nSend poster (title caption) + video.\nWhen done: <code>/complete</code>", parse_mode=ParseMode.HTML)
         _clear_upload_state(admin.id, context)
         context.user_data["upload_mode"] = True
         context.user_data["upload_step"] = "poster"
-        context.user_data["upload_data"] = {"movies": [], "price": price, "category": "movie"}
+        context.user_data["upload_category"] = cat
+        context.user_data["upload_data"] = {"movies": [], "price": price, "category": cat}
         return
 
 async def handle_upload_price_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -10805,11 +12554,13 @@ async def handle_upload_price_text(update: Update, context: ContextTypes.DEFAULT
         context.user_data["upload_price_selected"] = True
         context.user_data.pop("awaiting_upload_price", None)
         
-        await update.message.reply_text(f"✅ Price set to <b>{price} KES</b>!\n\nNow send a <b>poster photo</b> with the movie title as the caption.\nThen send the <b>movie file</b> (video or document).\nRepeat for as many movies as you want.\n\nWhen done, type <code>/complete</code> to finalize.", parse_mode=ParseMode.HTML)
+        cat = context.user_data.get("upload_category") or "movie"
+        await update.message.reply_text(f"✅ Price set to <b>{price} KES</b>!\n\nCategory: <b>{cat}</b>\nSend poster (title caption) + video.\nWhen done: <code>/complete</code>", parse_mode=ParseMode.HTML)
         _clear_upload_state(admin.id, context)
         context.user_data["upload_mode"] = True
         context.user_data["upload_step"] = "poster"
-        context.user_data["upload_data"] = {"movies": [], "price": price, "category": "movie"}
+        context.user_data["upload_category"] = cat
+        context.user_data["upload_data"] = {"movies": [], "price": price, "category": cat}
     except ValueError:
         await update.message.reply_text("❌ Invalid price. Please send a number like <code>15</code> or <code>25</code>.", parse_mode=ParseMode.HTML)
 
@@ -10990,7 +12741,8 @@ async def complete_upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if saved:
         items = []
         items.append({"label": "✅ UPLOAD COMPLETE!", "value": ""})
-        items.append({"label": "🎬 Movies saved:", "value": str(len(saved))})
+        items.append({"label": "🎥 Movies saved:", "value": str(len(saved))})
+        items.append({"label": "📁 Category:", "value": str(upload_data.get("category") or "movie")})
         items.append({"label": "💰 Price:", "value": f"{upload_data.get('price', 10)} KES"})
         
         summary = render_menu_for_user(admin.id, "✅ UPLOAD COMPLETE!", items)
@@ -12343,6 +14095,175 @@ async def toggleprem_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 # ============ SHOW HOME ============
+async def browse_series_page(update: Update, context: ContextTypes.DEFAULT_TYPE, page: int = 0):
+    """List series. Button mode = text buttons only; poster mode = album + buttons."""
+    query = update.callback_query
+    user = update.effective_user
+    mode = get_display_mode()
+    per_page = 20 if mode == "button" else 9
+    skip = page * per_page
+    series_list = []
+    total = 0
+    if series_bundles_collection is not None:
+        try:
+            # Only real series from /confronterking, /Confronterking2, /Confronterking3
+            # Exclude album "GET ALL ONCE" single-movie groups (is_collection without is_confronter_bundle)
+            q = {
+                "is_confronter_bundle": True,
+            }
+            total = series_bundles_collection.count_documents(q)
+            series_list = list(
+                series_bundles_collection.find(q).sort("created_at", DESCENDING).skip(skip).limit(per_page)
+            )
+        except Exception as e:
+            logger.error(f"browse_series: {e}")
+    if not series_list:
+        text = add_footer(f"🎥 {style_title('Series')}\n{style_sub('No series yet')}")
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Home", callback_data="back")]])
+        if query:
+            await edit_or_send_message(query, text, reply_markup=kb, parse_mode=ParseMode.HTML)
+        else:
+            await context.bot.send_message(chat_id=user.id, text=text, reply_markup=kb, parse_mode=ParseMode.HTML)
+        return
+    rows = []
+    for s in series_list:
+        title = clean_movie_title_for_button(s.get("button_title") or s.get("title") or "Series", max_len=26)
+        parts = s.get("total_parts") or s.get("episode_count") or "?"
+        price = s.get("price") or 0
+        tok = s.get("token")
+        label = f"🎥 {title} · {parts}p · {price} KES"
+        rows.append([InlineKeyboardButton(label, callback_data=f"series_open_{tok}")])
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton("⬅️ Prev", callback_data=f"browse_series_{page-1}"))
+    if skip + per_page < total:
+        nav.append(InlineKeyboardButton("Next ➡️", callback_data=f"browse_series_{page+1}"))
+    if nav:
+        rows.append(nav)
+    rows.append([InlineKeyboardButton("◀️ Home", callback_data="back")])
+    text = add_footer(f"🎥 {style_title('Series')} · {total}")
+    kb = InlineKeyboardMarkup(rows)
+
+    # Poster mode: album of series posters then buttons
+    if mode != "button":
+        media = []
+        for s in series_list[:9]:
+            pfid = (s.get("poster_file_id") or "").strip()
+            pu = (s.get("poster_url") or "").strip()
+            try:
+                p = await resolve_safe_photo(context.bot, pfid, pu, context="series_album")
+            except Exception:
+                p = None
+            if p is not None and p not in media:
+                media.append(p)
+        chat_id = user.id
+        if media:
+            try:
+                # Fake movie-like dicts for caption helper
+                fake = [{"title": (s.get("button_title") or s.get("title") or "Series")} for s in series_list[:9]]
+                await send_album_chunked(
+                    context.bot, chat_id, media,
+                    caption=build_album_caption(fake),
+                    parse_mode=ParseMode.HTML,
+                )
+            except Exception as e:
+                logger.warning(f"series album: {e}")
+        await context.bot.send_message(chat_id=chat_id, text=text, reply_markup=kb, parse_mode=ParseMode.HTML)
+        return
+
+    if query:
+        await edit_or_send_message(query, text, reply_markup=kb, parse_mode=ParseMode.HTML)
+    else:
+        await context.bot.send_message(chat_id=user.id, text=text, reply_markup=kb, parse_mode=ParseMode.HTML)
+
+
+async def browse_category_movies(update: Update, context: ContextTypes.DEFAULT_TYPE, category: str = "requested", page: int = 0):
+    """Browse movies by category. Button mode = list; poster mode = album of up to 9 + buttons."""
+    query = update.callback_query
+    user = update.effective_user
+    mode = get_display_mode()
+    per_page = 20 if mode == "button" else 9
+    skip = page * per_page
+    movies = []
+    total = 0
+    if movies_collection is not None:
+        try:
+            if category in ("requested", "most_requested"):
+                cat_re = re.compile(r"^(requested|most[_\s-]?requested)$", re.I)
+                title = "Most requested"
+            elif category == "trending":
+                cat_re = re.compile(r"^(trending|trend)$", re.I)
+                title = "Trending"
+            else:
+                cat_re = re.compile(f"^{re.escape(category)}$", re.I)
+                title = category.title()
+            q = {"category": {"$regex": cat_re}}
+            total = movies_collection.count_documents(q)
+            movies = list(movies_collection.find(q).sort("created_at", DESCENDING).skip(skip).limit(per_page))
+        except Exception as e:
+            logger.error(f"browse_category: {e}")
+            title = category.title()
+    else:
+        title = "Most requested" if category in ("requested", "most_requested") else category.title()
+    icon = "🔥" if "request" in title.lower() else "📈"
+    if not movies:
+        text = add_footer(f"{icon} {style_title(title)}\n{style_sub('No movies yet')}")
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Home", callback_data="back")]])
+        if query:
+            await edit_or_send_message(query, text, reply_markup=kb, parse_mode=ParseMode.HTML)
+        else:
+            await context.bot.send_message(chat_id=user.id, text=text, reply_markup=kb, parse_mode=ParseMode.HTML)
+        return
+
+    rows = []
+    for m in movies:
+        t = clean_movie_title_for_button(m.get("title") or "Movie", max_len=28)
+        tok = m.get("token")
+        price = m.get("price", 0)
+        label = f"{t} — {price} KES" if price else f"{t} — FREE"
+        rows.append([InlineKeyboardButton(label, callback_data=f"movie_detail_{tok}")])
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton("⬅️ Prev", callback_data=f"category_{category}_{page-1}"))
+    if skip + per_page < total:
+        nav.append(InlineKeyboardButton("Next ➡️", callback_data=f"category_{category}_{page+1}"))
+    if nav:
+        rows.append(nav)
+    rows.append([InlineKeyboardButton("◀️ Home", callback_data="back")])
+    kb = InlineKeyboardMarkup(rows)
+    header = add_footer(f"{icon} {style_title(title)} · {total}")
+
+    # Poster mode: album of posters then buttons (like browse all movies)
+    if mode != "button":
+        media = []
+        for m in movies[:9]:
+            pfid = (m.get("poster_file_id") or m.get("poster_tg_file_id") or "").strip()
+            pu = (m.get("poster_url") or "").strip()
+            try:
+                p = await resolve_safe_photo(context.bot, pfid, pu, context="category_album")
+            except Exception:
+                p = None
+            if p is not None and p not in media:
+                media.append(p)
+        chat_id = user.id
+        if media:
+            try:
+                await send_album_chunked(
+                    context.bot, chat_id, media,
+                    caption=build_album_caption(movies[:9]),
+                    parse_mode=ParseMode.HTML,
+                )
+            except Exception as e:
+                logger.warning(f"category album: {e}")
+        await context.bot.send_message(chat_id=chat_id, text=header, reply_markup=kb, parse_mode=ParseMode.HTML)
+        return
+
+    if query:
+        await edit_or_send_message(query, header, reply_markup=kb, parse_mode=ParseMode.HTML)
+    else:
+        await context.bot.send_message(chat_id=user.id, text=header, reply_markup=kb, parse_mode=ParseMode.HTML)
+
+
 async def show_home(update: Update, context: ContextTypes.DEFAULT_TYPE, edit=False):
     user = update.effective_user
     chat_id = update.effective_chat.id
@@ -12350,84 +14271,127 @@ async def show_home(update: Update, context: ContextTypes.DEFAULT_TYPE, edit=Fal
 
     track_user_bg(user.id, user.username, user.first_name, user.last_name)
     
-    total_users = get_user_count()
-    username_display = f"@{user.username}" if user.username else "No username"
+    username_display = f"@{user.username}" if user.username else (user.first_name or "user")
     has_sub, sub_type, expiry, used, max_movies = has_active_subscription(user.id)
-    
-    items = []
-    items.append({"label": f"👋 ʜɪ ᴡᴇʟᴄᴏᴍᴇ, {user.first_name}!", "value": ""})
-    items.append({"label": f"👤 {username_display}", "value": ""})
-    items.append({"label": f"👥 User: {total_users}", "value": ""})
-    items.append({"label": "", "value": ""})
-    
-    if has_sub:
-        items.append({"label": f"🎉 Active: {sub_type.title()} Pass", "value": ""})
-        if expiry:
-            items.append({"label": f"📅 Expires: {expiry.strftime('%Y-%m-%d')}", "value": ""})
-        # Show used movies but NOT the limit
-        if used > 0:
-            items.append({"label": f"🎬 Movies used: {used}", "value": ""})
-        items.append({"label": "", "value": ""})
-        items.append({"label": "✅️ No limit for getting movies!", "value": ""})
+    cart_count = len(get_user_cart(user_id)) if get_cart_enabled() else 0
+    wallet_bal = get_wallet_balance(user_id)
+    brand = BOT_DISPLAY_NAME or MENU_TITLE or "Movie Bot"
+    home_style = get_home_style()
+    single_price = get_default_price()
+    total_users = get_user_count()
+
+    if home_style == "king":
+        # Classic / king start menu: user count + Single price + wallet balance + genre grid
+        lines = [
+            f"⚡ 🎬 {style_title(brand)}",
+            "────────────────────",
+            f"👋 HI WELCOME, {escape_html(user.first_name or 'friend')}!",
+            f"👤 {escape_html(username_display)}",
+            f"👥 User: {total_users}",
+            f"🚀 Get movies without delay cheap!",
+            f"💳 Single: {single_price} KES",
+        ]
+        if get_wallet_enabled():
+            lines.append(f"💰 Wallet: {wallet_bal} KES")
+        lines.append("────────────────────")
+        if has_sub:
+            lines.append(f"🎉 {style_sub((sub_type or 'Pass').title() + ' active')}")
+            if expiry:
+                lines.append(f"📅 Until {expiry.strftime('%Y-%m-%d')}")
+        welcome_text = "\n".join(lines)
+        welcome_text = add_footer(welcome_text)
+        welcome_text = apply_premium_emojis(welcome_text)
+
+        keyboard = [
+            [
+                InlineKeyboardButton(style_btn("SEARCH ALL MOVIES 🔍"), callback_data="search_movies"),
+                InlineKeyboardButton(style_btn("BROWSE ALL MOVIES 🎬"), callback_data="watch_all_movies_0"),
+            ],
+            [
+                InlineKeyboardButton(style_btn("BROWSE MOVIE COLLECT"), callback_data="browse_series_0"),
+                InlineKeyboardButton(style_btn("MORE MOVIES ♻️"), callback_data="more_movies"),
+            ],
+            (
+                [InlineKeyboardButton(style_btn(f"MY WALLET 💰 ({wallet_bal})"), callback_data="wallet_home"),
+                 InlineKeyboardButton(style_btn(f"MY CART 🛒 ({cart_count})" if cart_count else "MY CART 🛒"), callback_data="cart_view")]
+                if get_wallet_enabled() else
+                [InlineKeyboardButton(style_btn(f"MY CART 🛒 ({cart_count})" if cart_count else "MY CART 🛒"), callback_data="cart_view")]
+            ),
+        ]
+        # Genre rows when enabled (callback matches existing genre_ handler → search)
+        if get_genre_buttons_enabled():
+            for row in get_active_genre_rows():
+                keyboard.append([
+                    InlineKeyboardButton(
+                        style_btn(f"{GENRE_EMOJI.get(g, '🎬')} {g}" if isinstance(g, str) else str(g)),
+                        callback_data=f"genre_{g}" if isinstance(g, str) else f"genre_{g}"
+                    ) for g in (row if isinstance(row, (list, tuple)) else [row])
+                ])
+        # Footer actions
+        visit = VISIT_CHANNEL_LINK or (f"https://t.me/{PUBLIC_CHANNEL_USERNAME.lstrip('@')}" if PUBLIC_CHANNEL_USERNAME else None)
+        bottom = []
+        bottom.append(InlineKeyboardButton(style_btn("HOW THIS BOT WORKS 📖"), callback_data="how_bot_works"))
+        if visit:
+            bottom.append(InlineKeyboardButton(style_btn("VISIT OUR CHANNEL 🌐"), url=visit))
+        keyboard.append(bottom)
+        admin_row = []
+        if ADMIN_USERNAME or ADMIN_LINK:
+            admin_url = ADMIN_LINK or (f"https://t.me/{ADMIN_USERNAME.lstrip('@')}" if ADMIN_USERNAME else None)
+            if admin_url:
+                admin_row.append(InlineKeyboardButton(style_btn("ADMIN 👨‍💼"), url=admin_url))
+            else:
+                admin_row.append(InlineKeyboardButton(style_btn("ADMIN 👨‍💼"), callback_data="admin_contact"))
+        else:
+            admin_row.append(InlineKeyboardButton(style_btn("ADMIN 👨‍💼"), callback_data="admin_contact"))
+        admin_row.append(InlineKeyboardButton(style_btn("ADD FROM CHANNEL ➕"), callback_data="add_from_channel"))
+        keyboard.append(admin_row)
+        welcome_kb = InlineKeyboardMarkup(keyboard)
     else:
-        plans = get_subscription_plans()
-        items.append({"label": "🚀 Get movies without delay cheap!", "value": ""})
-        items.append({"label": "", "value": ""})
-        items.append({"label": f"💳 Single: {get_default_price()} KES", "value": ""})
-        if get_subscription_enabled():
-            items.append({"label": f"🌼 Weekly: {plans['weekly']['price']} KES", "value": ""})
-            items.append({"label": f"🌴 2-Week: {plans['2week']['price']} KES", "value": ""})
-            items.append({"label": f"☔ 3-Week: {plans['3week']['price']} KES", "value": ""})
-            items.append({"label": f"🔥 Monthly: {plans['monthly']['price']} KES", "value": ""})
-    
-    welcome_text = render_menu_for_user(user_id, MENU_TITLE, items)
-    welcome_text = add_footer(welcome_text)
-    welcome_text += get_datetime_footer()
-    # Premium wrap already applied in add_footer/render — do NOT await network refresh here (keeps /start fast)
-    welcome_text = apply_premium_emojis(welcome_text)
+        # Modern home (wallet / cart / trending style)
+        lines = [
+            f"🎥 {style_title(f'Welcome to {brand}')}",
+            f"{style_sub('Hello')} {escape_html(username_display)}",
+            style_sub("Movies & series"),
+        ]
+        if has_sub:
+            lines.append(f"🎉 {style_sub(sub_type.title() + ' Pass')}")
+            if expiry:
+                lines.append(f"📅 {expiry.strftime('%Y-%m-%d')}")
+        if get_wallet_enabled():
+            lines.append(f"💳 {style_sub('Wallet')}: {wallet_bal} KES")
+        welcome_text = "\n".join(lines)
+        welcome_text = add_footer(welcome_text)
+        welcome_text = apply_premium_emojis(welcome_text)
 
-    genre_rows = []
-    if get_genre_buttons_enabled():
-        for row in get_active_genre_rows():
-            btn_row = []
-            for genre in row:
-                emoji = GENRE_EMOJI.get(genre, "🎬")
-                # compact: name then emoji; full: emoji then name (matches screenshots)
-                if get_genre_style() == "full":
-                    label = f"{emoji} {genre}"
-                else:
-                    label = f"{genre} {emoji}"
-                btn_row.append(InlineKeyboardButton(label, callback_data=f"genre_{genre}"))
-            genre_rows.append(btn_row)
-
-    keyboard = [
-        [InlineKeyboardButton("ꜱᴇᴀʀᴄʜ ᴀʟʟ ᴍᴏᴠɪᴇꜱ 🔍", callback_data="search_movies"),
-         InlineKeyboardButton("ʙʀᴏᴡꜱᴇ ᴀʟʟ ᴍᴏᴠɪᴇꜱ 🎬", callback_data="watch_all_movies_0")],
-        [InlineKeyboardButton("ʙʀᴏᴡꜱᴇ ᴍᴏᴠɪᴇ ᴄᴏʟʟᴇᴄᴛɪᴏɴꜱ 📦", callback_data="browse_bundles_0"),
-         InlineKeyboardButton("ᴍᴏʀᴇ ᴍᴏᴠɪᴇꜱ ♻️", callback_data="more_movies")],
-    ]
-    if get_cart_enabled():
-        keyboard.append([InlineKeyboardButton("ᴍʏ ᴄᴀʀᴛ 🛒", callback_data="cart_view")])
-    keyboard.extend(genre_rows)
-
-    second_block = []
-    if get_subscription_enabled():
-        second_block.append(InlineKeyboardButton("ɢᴇᴛ ꜱᴜʙꜱᴄʀɪᴘᴛɪᴏɴ 🔹", callback_data="show_plans"))
-    if get_getbot_enabled():
-        second_block.append(InlineKeyboardButton("ɢᴇᴛ ʙᴏᴛ ʟɪᴋᴇ ᴛʜɪꜱ 🤖", callback_data="getbot_cmd"))
-    second_block.append(InlineKeyboardButton("ʜᴏᴡ ᴛʜɪꜱ ʙᴏᴛ ᴡᴏʀᴋꜱ 📖", callback_data="how_bot_works"))
-    if MY_CHANNEL:
-        channel_url = f"https://t.me/{MY_CHANNEL.lstrip('@')}" if not MY_CHANNEL.startswith('http') else MY_CHANNEL
-        second_block.append(InlineKeyboardButton("ᴠɪꜱɪᴛ ᴏᴜʀ ᴄʜᴀɴɴᴇʟ 🌍", url=channel_url))
-    if ADMIN_USERNAME:
-        admin_url = f"https://t.me/{ADMIN_USERNAME.lstrip('@')}" if not ADMIN_USERNAME.startswith('http') else ADMIN_USERNAME
-        second_block.append(InlineKeyboardButton("ᴀᴅᴍɪɴ 👨‍💼", url=admin_url))
-    if ADDITIONAL_CHANNELS:
-        second_block.append(InlineKeyboardButton("ᴀᴅᴅ ꜰʀᴏᴍ ᴄʜᴀɴɴᴇʟ ➕", callback_data="visit_channels"))
-    for i in range(0, len(second_block), 2):
-        keyboard.append(second_block[i:i+2])
-    
-    welcome_kb = InlineKeyboardMarkup(keyboard)
+        keyboard = [
+            (
+                [InlineKeyboardButton(style_btn("💳 My Wallet"), callback_data="wallet_home"),
+                 InlineKeyboardButton(style_btn(f"🛒 Cart ({cart_count})"), callback_data="cart_view")]
+                if get_wallet_enabled() else
+                [InlineKeyboardButton(style_btn(f"🛒 Cart ({cart_count})"), callback_data="cart_view")]
+            ),
+            [InlineKeyboardButton(style_btn("🔍 Search movies"), callback_data="search_movies")],
+            [
+                InlineKeyboardButton(style_btn("📈 Trending"), callback_data="category_trending_0"),
+                InlineKeyboardButton(style_btn("🔥 Most requested"), callback_data="category_requested_0"),
+            ],
+            [
+                InlineKeyboardButton(style_btn("🎥 Series"), callback_data="browse_series_0"),
+                InlineKeyboardButton(style_btn("📺 Channels"), callback_data="more_movies"),
+            ],
+            [
+                InlineKeyboardButton(style_btn("📚 My purchases"), callback_data="mymovies_list"),
+            ],
+        ]
+        if ADMIN_USERNAME or ADMIN_LINK:
+            admin_url = ADMIN_LINK or (f"https://t.me/{ADMIN_USERNAME.lstrip('@')}" if ADMIN_USERNAME else None)
+            if admin_url:
+                keyboard[-1].append(InlineKeyboardButton(style_btn("👨‍💼 Admin"), url=admin_url))
+            else:
+                keyboard[-1].append(InlineKeyboardButton(style_btn("👨‍💼 Admin"), callback_data="admin_contact"))
+        else:
+            keyboard[-1].append(InlineKeyboardButton(style_btn("👨‍💼 Admin"), callback_data="admin_contact"))
+        welcome_kb = InlineKeyboardMarkup(keyboard)
 
     if edit:
         query = update.callback_query
@@ -12510,6 +14474,28 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             plan = token.replace('sub_', '')
             await handle_subscription_payment(update, context, plan)
             return
+
+        # Wallet / phone pending conflict — let user continue wallet or cancel then open movie
+        if not token.startswith(('pay_', 'sub_')) and token != 'search':
+            blocking, reason = user_has_blocking_operation(user.id, context)
+            if blocking and reason in ("awaiting_wallet_topup", "awaiting_phone", "pending_payment", "stk_sent", "awaiting_phone"):
+                context.user_data["resume_after_wallet"] = {"movie_token": token}
+                kb = InlineKeyboardMarkup([
+                    [InlineKeyboardButton("✅ Continue to wallet / payment", callback_data="op_continue_wallet")],
+                    [InlineKeyboardButton("❌ Cancel pending → open movie", callback_data="op_cancel_wallet_continue")],
+                ])
+                await context.bot.send_message(
+                    chat_id=update.effective_chat.id,
+                    text=add_footer(
+                        "⚠️ <b>You have an active operation</b>\n\n"
+                        f"Status: <code>{escape_html(str(reason))}</code>\n\n"
+                        "Continue your wallet / M-Pesa payment, or cancel it and open this movie link."
+                    ),
+                    reply_markup=kb,
+                    parse_mode=ParseMode.HTML,
+                )
+                return
+
         if token == 'search':
             keyboard = InlineKeyboardMarkup([[InlineKeyboardButton(f"❌ Cancel", callback_data="cancel_search")]])
             search_text = add_footer(f"""🔍 <b>Search Movies</b>
@@ -12529,6 +14515,22 @@ Example: <code>Horror</code> or <code>Furious</code>
             await context.bot.send_message(chat_id=update.effective_chat.id, text=maint_text, reply_markup=maint_kb, parse_mode=ParseMode.HTML)
             return
 
+        # Grouped series deep-link from /confronterking2: g_{main}_{start}_{end}
+        if token.startswith("g_") and token.count("_") >= 3:
+            try:
+                # g_MAIN_START_END  (main may contain underscores rarely — use rsplit)
+                body = token[2:]  # after g_
+                main_tok, start_s, end_s = body.rsplit("_", 2)
+                start_p, end_p = int(start_s), int(end_s)
+                if start_p > end_p:
+                    start_p, end_p = end_p, start_p
+                selected = list(range(start_p, end_p + 1))
+                series_g = series_bundles_collection.find_one({"token": main_tok}) if series_bundles_collection is not None else None
+                await deliver_free_parts_and_charge_paid(update, context, main_tok, selected, series=series_g)
+                return
+            except Exception as ge:
+                logger.error(f"group start parse: {ge}")
+
         series = None
         cached = cache_get_token(token)
         if cached and cached[0] == 'series':
@@ -12544,6 +14546,10 @@ Example: <code>Horror</code> or <code>Furious</code>
             has_sub, sub_type, expiry, used, max_movies = has_active_subscription(user.id)
             if has_sub:
                 await forward_series(update, context, series, is_subscriber=True)
+                return
+            # King3 large series → interactive picker (not instant full payment)
+            if (series.get("post_mode") or "") == "large":
+                await show_king3_series_picker(update, context, series)
                 return
             existing_payment = None
             try:
@@ -12640,9 +14646,13 @@ Example: <code>Horror</code> or <code>Furious</code>
                     pass
 
             # Minimal payment message — NO long BUNDLE DETAILS block
-            payment_text = apply_premium_emojis(f"💳 <b>Pay {price} KES</b> to receive all {ep_count} movies\n\nChoose payment method:") + get_datetime_footer()
+            payment_text = add_footer(apply_premium_emojis(
+                f"🎯 {style_title('Get All Once')}\n"
+                f"{style_sub('Parts')}: {ep_count}\n"
+                f"{style_sub('Pay')}: {price} KES"
+            ))
             auth_url = None
-            keyboard = build_payment_keyboard(auth_url, ref, price, user.id, plans, include_subs=True)
+            keyboard = build_payment_keyboard(auth_url, ref, price, user.id, plans, include_subs=True, movie_token=token)
             if get_cart_enabled():
                 keyboard = add_cart_button_to_keyboard(keyboard, token)
             sent_msg = await context.bot.send_message(chat_id=chat_id, text=payment_text, reply_markup=keyboard, parse_mode=ParseMode.HTML)
@@ -12655,7 +14665,7 @@ Example: <code>Horror</code> or <code>Furious</code>
                 if not url:
                     return
                 try:
-                    new_kb = build_payment_keyboard(url, _ref, _price, user.id, _plans)
+                    new_kb = build_payment_keyboard(url, _ref, _price, user.id, _plans, movie_token=_token)
                     if get_cart_enabled():
                         new_kb = add_cart_button_to_keyboard(new_kb, _token)
                     await message.edit_reply_markup(reply_markup=new_kb)
@@ -12703,20 +14713,20 @@ Example: <code>Horror</code> or <code>Furious</code>
             await forward_movie(update, context, movie)
             return
 
+        # Deep-link / token start → full movie information (same card as browse)
+        await show_movie_detail(update, context, token)
+        return
+        # --- legacy short caption path kept below only if needed (unreachable after return) ---
         price = movie.get('price', get_default_price())
         plans = get_subscription_plans()
         poster_url = movie.get("poster_url", "")
 
-        items = []
-        items.append({"label": "🎬 Title:", "value": clean_movie_title_for_button(movie['title'])})
-        desc = movie.get('description', '')
-        if desc: items.append({"label": "📝 Desc:", "value": desc[:40]})
-        items.append({"label": "💳 Price:", "value": f"{price} KES"})
-        items.append({"label": "🏷️ Category:", "value": movie.get('category', 'movie').title()})
-
-        caption = render_menu_for_user(user.id, "🎦 𝐌𝐨𝐯𝐢𝐞 𝐈𝐧𝐟𝐨𝐫𝐦𝐚𝐭𝐢𝐨𝐧", items)
-        caption = add_footer(caption)
-        caption += apply_premium_emojis(f"\n\n💳 Choose payment method:") + get_datetime_footer()
+        mtitle = movie.get('title') or 'Movie'
+        caption = (
+            f"🎬 {style_title(mtitle)}\n"
+            f"{style_sub('Pay')}: {price} KES"
+        )
+        caption = add_footer(apply_premium_emojis(caption))
 
         ref = f"mv_{secrets.token_hex(4)}"
         asyncio.create_task(asyncio.to_thread(track_pending_payment, user.id, ref))
@@ -12732,7 +14742,7 @@ Example: <code>Horror</code> or <code>Furious</code>
             if not url:
                 return
             try:
-                new_kb = build_payment_keyboard(url, _ref, _price, user.id, _plans, include_subs=False)
+                new_kb = build_payment_keyboard(url, _ref, _price, user.id, _plans, include_subs=False, movie_token=_token)
                 if get_cart_enabled():
                     new_kb = add_cart_button_to_keyboard(new_kb, _token)
                 if message.photo:
@@ -12743,7 +14753,7 @@ Example: <code>Horror</code> or <code>Furious</code>
                 logger.debug(f"Card URL attach skipped: {e}")
 
         auth_url = None
-        keyboard = build_payment_keyboard(auth_url, ref, price, user.id, plans, include_subs=False)
+        keyboard = build_payment_keyboard(auth_url, ref, price, user.id, plans, include_subs=False, movie_token=token)
         if get_cart_enabled(): keyboard = add_cart_button_to_keyboard(keyboard, token)
         reply_markup = keyboard
         chat_id = update.effective_chat.id
@@ -12792,7 +14802,7 @@ async def handle_subscription_payment(update: Update, context: ContextTypes.DEFA
     
     payment_text = render_menu_for_user(user.id, "🎟️ SUBSCRIPTION", items)
     payment_text = add_footer(payment_text)
-    payment_text += apply_premium_emojis(f"\n\n🔥 Get unlimited access to ALL movies!\n💳 Choose payment method:") + get_datetime_footer()
+    payment_text += apply_premium_emojis(f"\n{style_sub('Unlimited access')} · {style_sub('Pay')}")
     
     auth_url, _ = initialize_paystack_payment(email=f"user{user.id}@telegram.bot", amount_kes=plan_info["price"], reference=ref, metadata={"user_id": user.id, "plan": plan, "chat_id": update.effective_chat.id, "is_subscription": True}, plan=plan)
     keyboard = build_payment_keyboard(auth_url, ref, plan_info["price"], user.id, plans)
@@ -13431,7 +15441,7 @@ async def handle_bot_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
         except Exception:
             pass
         keyboard = build_payment_keyboard(auth_url, ref, initial, user_id, plans)
-        text = add_footer(f"💳 <b>Bot Subscription</b>\n\n💰 Amount: <b>{initial} KES</b>\n\nChoose payment method:")
+        text = add_footer(f"💳 {style_title('Bot Subscription')}\n{style_sub('Pay')}: {initial} KES")
         await edit_or_send_message(query, text, reply_markup=keyboard, parse_mode=ParseMode.HTML)
 
     elif data == "bot_info":
@@ -13913,12 +15923,19 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 💰 /setprice &lt;plan&gt; &lt;amount&gt; — Set plan price
 📊 /setmaxmovies &lt;plan&gt; &lt;max&gt; — Set plan movie limit
 💳 /togglecard — Toggle card/bank payments
+💰 /togglewallet — Toggle wallet feature on/off
 👑 /togglesubscription — Toggle subscriptions
 📱 /togglepayhero — Toggle M-Pesa gateway
 ⚙️ /togglegenre — Toggle genre buttons on/off
-⚙️ /togglegenre1 — Toggle genre button style
+⚙️ /togglegenre1 — Toggle genre button style (compact/full)
+⚙️ /togglegenrelatest — Same as /togglegenre (genres on classic home)
+🏠 /toggleking — Switch home menu modern ↔ king/classic (user count + Single price + wallet)
+🔤 /togglefont [name] — Cycle or set unicode font for titles & captions
+🔘 /togglebuttonfont [name] — Cycle or set unicode font for inline buttons
 👁️ /togglelimit — Show/hide movie limit remaining to users
 🧹 /clear_pending &lt;user_id&gt; — Clear pending tracker
+🛑 /canceluseractions &lt;user_id&gt; — Cancel pending ops for one user (phone/STK/wallet)
+🛑 /cancelalluserreactions confirm — Cancel pending ops for ALL users
 📢 /addchannel — Add a channel (forward a message)
 📋 /listchannels — List added channels
 ❌ /removechannel &lt;id&gt; — Remove a channel
@@ -14101,59 +16118,194 @@ async def mystatus_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(text, reply_markup=keyboard, parse_mode=ParseMode.HTML)
 
 async def cancel_reply_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """User /cancel — clear phone entry, wallet top-up, STK pending, search, uploads, etc.
+    Nothing left pending will continue processing after this.
+    """
     user = update.effective_user
-    
+    uid = user.id
+    msgs = []
+
+    # Admin-only modes first
     if context.user_data.get("pending_reply_to"):
         context.user_data.pop("pending_reply_to", None)
-        await update.message.reply_text("✅ Reply mode cancelled.")
-        return
-    
+        msgs.append("Reply mode")
     if context.user_data.get("upload_mode"):
-        _clear_upload_state(user.id, context)
-        await update.message.reply_text("❌ Upload cancelled.")
-        return
-    
+        try:
+            _clear_upload_state(uid, context)
+        except Exception:
+            context.user_data.pop("upload_mode", None)
+        msgs.append("Upload")
     if context.user_data.get("bulk_upload"):
-        _clear_bulk_upload_state(user.id, context)
-        await update.message.reply_text("❌ Bulk upload cancelled.")
-        return
-    
+        try:
+            _clear_bulk_upload_state(uid, context)
+        except Exception:
+            context.user_data.pop("bulk_upload", None)
+        msgs.append("Bulk upload")
     if context.user_data.get("bundle_session"):
         context.user_data.pop("bundle_session", None)
-        await update.message.reply_text("❌ Bundle creation cancelled.")
-        return
-    
+        msgs.append("Bundle creation")
     if context.user_data.get("select_bundle_session"):
         context.user_data.pop("select_bundle_session", None)
         context.user_data.pop("select_bundle_mode", None)
-        await update.message.reply_text("❌ Bundle selection cancelled.")
-        return
-    
+        msgs.append("Bundle selection")
     if context.user_data.get("confronter_upload_mode"):
-        session = get_upload_session(user.id)
-        if session:
-            delete_upload_session(user.id)
+        try:
+            session = get_upload_session(uid)
+            if session:
+                delete_upload_session(uid)
+        except Exception:
+            pass
         context.user_data.pop("confronter_upload_mode", None)
         context.user_data.pop("confronter_upload_admin", None)
-        await update.message.reply_text("❌ Confronter upload cancelled.")
-        return
-    
+        msgs.append("Confronter upload")
     if context.user_data.get("add_channel_mode"):
         context.user_data.pop("add_channel_mode", None)
-        await update.message.reply_text("❌ Channel addition cancelled.")
-        return
-    
+        msgs.append("Channel add")
     if context.user_data.get("awaiting_buttons"):
         context.user_data.pop("awaiting_buttons", None)
-        await update.message.reply_text("❌ Button input cancelled.")
-        return
-    
+        msgs.append("Button input")
     if context.user_data.get("post_draft"):
         context.user_data.pop("post_draft", None)
-        await update.message.reply_text("❌ Post creation cancelled.")
+        msgs.append("Post draft")
+
+    # Universal user ops — always clear payment/phone/wallet pending
+    summary = clear_user_all_pending(uid, context)
+    if summary.get("pending_payhero") or summary.get("pending_stk") or summary.get("payments_pending"):
+        msgs.append("Pending payment / M-Pesa")
+    if "awaiting_phone" in (summary.get("user_data_keys") or []) or context.user_data.get("awaiting_phone"):
+        msgs.append("Phone entry")
+    if "awaiting_wallet_topup" in (summary.get("user_data_keys") or []):
+        msgs.append("Wallet top-up")
+    if "awaiting_king3_parts" in (summary.get("user_data_keys") or []) or context.user_data.get("king3_token"):
+        context.user_data.pop("king3_token", None)
+        msgs.append("Series part selection")
+    if "awaiting_search" in (summary.get("user_data_keys") or []):
+        msgs.append("Search")
+
+    # Extra safety pops
+    for k in ("awaiting_phone", "awaiting_wallet_topup", "awaiting_search", "awaiting_king3_parts", "king3_token", "phone_input_handled"):
+        if context.user_data.pop(k, None) is not None and k not in str(msgs):
+            msgs.append(k.replace("awaiting_", "").replace("_", " "))
+
+    if msgs:
+        unique = []
+        for m in msgs:
+            if m not in unique:
+                unique.append(m)
+        await update.message.reply_text(
+            add_footer(
+                "✅ <b>Cancelled</b>\n\n"
+                + "\n".join(f"• {m}" for m in unique)
+                + "\n\nNothing pending will process. Use /start when ready."
+            ),
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Home", callback_data="back")]]),
+        )
+    else:
+        await update.message.reply_text(
+            add_footer("ℹ️ Nothing active to cancel.\n\nUse /start to browse or /help for commands."),
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Home", callback_data="back")]]),
+        )
+
+
+async def canceluseractions_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Admin only: /canceluseractions <user_id> — clear all pending ops for that user."""
+    if update.effective_user.id not in ADMIN_IDS:
         return
-    
-    await update.message.reply_text("ℹ️ No active operation to cancel.\n\nUse /help to see available commands.")
+    args = context.args or []
+    if not args:
+        await update.message.reply_text(
+            "Usage: /canceluseractions <user_id>\n"
+            "Clears phone entry, M-Pesa STK pending, wallet top-up flags, and payment tracker for that user."
+        )
+        return
+    try:
+        target_id = int(str(args[0]).strip())
+    except ValueError:
+        await update.message.reply_text("❌ Invalid user ID. Example: /canceluseractions 123456789")
+        return
+    summary = clear_user_all_pending(target_id, context=None)
+    total = (
+        int(summary.get("pending_payhero") or 0)
+        + int(summary.get("pending_stk") or 0)
+        + int(summary.get("payments_pending") or 0)
+    )
+    await update.message.reply_text(
+        add_footer(
+            f"✅ <b>Cleared actions for user</b> <code>{target_id}</code>\n\n"
+            f"• PayHero/Makamesco pending: {summary.get('pending_payhero', 0)}\n"
+            f"• Paystack STK pending: {summary.get('pending_stk', 0)}\n"
+            f"• Payments marked cancelled: {summary.get('payments_pending', 0)}\n"
+            f"• Tracker cleared: {'yes' if summary.get('tracker') else 'no'}\n\n"
+            f"{'No open pending found.' if total == 0 else 'User can start a new payment cleanly.'}"
+        ),
+        parse_mode=ParseMode.HTML,
+    )
+
+
+async def cancelalluserreactions_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Admin only: /cancelalluserreactions — cancel ALL users' pending phone/STK/payment ops."""
+    if update.effective_user.id not in ADMIN_IDS:
+        return
+    confirm = " ".join(context.args or []).strip().lower()
+    if confirm not in ("confirm", "yes", "force"):
+        await update.message.reply_text(
+            add_footer(
+                "⚠️ <b>Cancel ALL users' pending actions</b>\n\n"
+                "This marks every open phone / M-Pesa / payment as cancelled for <b>all users</b>.\n\n"
+                "To run it, send:\n"
+                "<code>/cancelalluserreactions confirm</code>"
+            ),
+            parse_mode=ParseMode.HTML,
+        )
+        return
+    counts = {"payhero": 0, "stk": 0, "payments": 0, "trackers": 0}
+    try:
+        if pending_payhero_collection is not None:
+            r = pending_payhero_collection.update_many(
+                {"status": {"$in": ["awaiting_phone", "stk_sent", "pending"]}},
+                {"$set": {"status": "cancelled", "cancelled_at": datetime.utcnow(), "cancelled_by": "cancelalluserreactions"}},
+            )
+            counts["payhero"] = getattr(r, "modified_count", 0) or 0
+    except Exception as e:
+        logger.error(f"cancelalluserreactions payhero: {e}")
+    try:
+        if pending_stk_collection is not None:
+            r = pending_stk_collection.update_many(
+                {"status": {"$in": ["awaiting_phone", "stk_sent", "pending"]}},
+                {"$set": {"status": "cancelled", "cancelled_at": datetime.utcnow(), "cancelled_by": "cancelalluserreactions"}},
+            )
+            counts["stk"] = getattr(r, "modified_count", 0) or 0
+    except Exception as e:
+        logger.error(f"cancelalluserreactions stk: {e}")
+    try:
+        if payments_collection is not None:
+            r = payments_collection.update_many(
+                {"status": {"$in": ["pending", "awaiting_phone", "stk_sent"]}},
+                {"$set": {"status": "cancelled", "cancelled_at": datetime.utcnow(), "updated_at": datetime.utcnow()}},
+            )
+            counts["payments"] = getattr(r, "modified_count", 0) or 0
+    except Exception as e:
+        logger.error(f"cancelalluserreactions payments: {e}")
+    try:
+        if pending_payment_tracker is not None:
+            r = pending_payment_tracker.delete_many({})
+            counts["trackers"] = getattr(r, "deleted_count", 0) or 0
+    except Exception as e:
+        logger.error(f"cancelalluserreactions tracker: {e}")
+    total = counts["payhero"] + counts["stk"] + counts["payments"]
+    await update.message.reply_text(
+        add_footer(
+            "✅ <b>All user pending actions cancelled</b>\n\n"
+            f"• Makamesco/PayHero pending: <b>{counts['payhero']}</b>\n"
+            f"• Paystack STK pending: <b>{counts['stk']}</b>\n"
+            f"• Payments marked cancelled: <b>{counts['payments']}</b>\n"
+            f"• Trackers removed: <b>{counts['trackers']}</b>\n\n"
+            + ("Nothing was open." if total == 0 else "Users can start fresh payments.")
+        ),
+        parse_mode=ParseMode.HTML,
+    )
 
 # ============ TOGGLE COMMANDS (admin) ============
 async def toggle_display_mode_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -14208,6 +16360,114 @@ async def toggle_genre1_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"full = Horror / Action / Kihindi grid\n\n"
         f"Genre buttons are ON. Use /togglegenre to hide them."
     ), parse_mode=ParseMode.HTML)
+
+async def toggle_genrelatest_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Admin: toggle genre buttons on home (alias of /togglegenre) — for classic/king menu."""
+    await toggle_genre_cmd(update, context)
+
+async def toggleking_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Admin: switch home menu between modern (wallet/cart) and king/classic (user count + Single price + genres)."""
+    if update.effective_user.id not in ADMIN_IDS:
+        return
+    cur = get_home_style()
+    nxt = "modern" if cur == "king" else "king"
+    set_home_style(nxt)
+    if nxt == "king":
+        desc = (
+            "👑 <b>KING / CLASSIC home</b>\n\n"
+            "• Shows User count + Single price\n"
+            "• SEARCH / BROWSE / MORE + genre grid\n"
+            "• Use /togglegenre + /togglegenre1 for genres\n"
+            "• /start will use this layout for everyone"
+        )
+    else:
+        desc = (
+            "✨ <b>MODERN home</b>\n\n"
+            "• Wallet + Cart + Trending / Most requested\n"
+            "• Cleaner new menu (no genre grid on home)\n"
+            "• /start will use this layout for everyone"
+        )
+    await update.message.reply_text(add_footer(f"🏠 Home style → <b>{nxt.upper()}</b>\n\n{desc}"), parse_mode=ParseMode.HTML)
+
+async def togglefont_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Admin: cycle or set unicode font applied to titles & body (style_title / style_sub)."""
+    if update.effective_user.id not in ADMIN_IDS:
+        return
+    args = context.args or []
+    keys = list(FONT_STYLES.keys())
+    if not args:
+        # Cycle to next
+        cur = get_font_style()
+        try:
+            idx = keys.index(cur)
+            nxt = keys[(idx + 1) % len(keys)]
+        except ValueError:
+            nxt = "default"
+        set_font_style(nxt)
+        sample = style_title("Sample Title") + "\n" + style_sub("Sample body text")
+        await update.message.reply_text(
+            add_footer(
+                f"🔤 <b>Font style</b> → <b>{FONT_STYLES[nxt]['name']}</b> (<code>{nxt}</code>)\n\n"
+                f"Sample:\n{sample}\n\n"
+                f"Available: <code>{', '.join(keys)}</code>\n"
+                f"Or: /togglefont monospace | serif_bold | sans | italic | small_caps …"
+            ),
+            parse_mode=ParseMode.HTML,
+        )
+        return
+    key = " ".join(args).strip().lower()
+    if set_font_style(key):
+        k = get_font_style()
+        sample = style_title("Sample Title") + "\n" + style_sub("Sample body text")
+        await update.message.reply_text(
+            add_footer(f"🔤 Font set to <b>{FONT_STYLES[k]['name']}</b>\n\n{sample}"),
+            parse_mode=ParseMode.HTML,
+        )
+    else:
+        await update.message.reply_text(
+            add_footer(f"❌ Unknown font. Use one of:\n<code>{', '.join(keys)}</code>"),
+            parse_mode=ParseMode.HTML,
+        )
+
+async def togglebuttonfont_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Admin: cycle or set unicode font applied to inline keyboard button labels (style_btn)."""
+    if update.effective_user.id not in ADMIN_IDS:
+        return
+    args = context.args or []
+    keys = list(FONT_STYLES.keys())
+    if not args:
+        cur = get_button_font_style()
+        try:
+            idx = keys.index(cur)
+            nxt = keys[(idx + 1) % len(keys)]
+        except ValueError:
+            nxt = "default"
+        set_button_font_style(nxt)
+        sample = style_btn("SEARCH ALL MOVIES") + " | " + style_btn("Pay with M-Pesa")
+        await update.message.reply_text(
+            add_footer(
+                f"🔘 <b>Button font</b> → <b>{FONT_STYLES[nxt]['name']}</b> (<code>{nxt}</code>)\n\n"
+                f"Sample buttons:\n{sample}\n\n"
+                f"Available: <code>{', '.join(keys)}</code>\n"
+                f"Or: /togglebuttonfont monospace | sans_bold | italic | small_caps …\n"
+                f"Use <code>default</code> for normal Telegram button text."
+            ),
+            parse_mode=ParseMode.HTML,
+        )
+        return
+    key = " ".join(args).strip().lower()
+    if set_button_font_style(key):
+        k = get_button_font_style()
+        sample = style_btn("SEARCH ALL MOVIES") + " | " + style_btn("Pay with M-Pesa")
+        await update.message.reply_text(
+            add_footer(f"🔘 Button font set to <b>{FONT_STYLES[k]['name']}</b>\n\n{sample}"),
+            parse_mode=ParseMode.HTML,
+        )
+    else:
+        await update.message.reply_text(
+            add_footer(f"❌ Unknown font. Use one of:\n<code>{', '.join(keys)}</code>"),
+            parse_mode=ParseMode.HTML,
+        )
 
 async def togglecard_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id not in ADMIN_IDS:
@@ -14324,6 +16584,21 @@ Status: {status}
 Users will {'see' if new_val else 'not see'} the shopping cart feature.
 
 When enabled, users can add multiple movies to cart and pay once."""))
+
+
+async def togglewallet_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Admin: /togglewallet — enable/disable wallet feature globally."""
+    if update.effective_user.id not in ADMIN_IDS:
+        return
+    current = get_wallet_enabled()
+    new_val = not current
+    set_wallet_enabled(new_val)
+    status = f"✅ ENABLED" if new_val else f"❌ DISABLED"
+    await reply_html_safe(update.message, add_footer(
+        f"💳 <b>Wallet Toggle</b>\n\n"
+        f"Status: {status}\n\n"
+        f"{'Users see wallet balance, top-up, and Pay with Wallet.' if new_val else 'Wallet is OFF — no wallet buttons, no top-up, no Pay with Wallet. Movie M-Pesa still works normally.'}"
+    ))
 
 # ============ RE-ENGAGEMENT (24H AUTO MESSAGE) ============
 DEFAULT_REENGAGE_TEXT = (
@@ -15234,6 +17509,7 @@ def setup_handlers():
 
     application.add_handler(CommandHandler("dev", dev_cmd))
     application.add_handler(CommandHandler("help", help_cmd))
+    application.add_handler(CommandHandler("wallet", wallet_cmd))
     application.add_handler(CommandHandler("cart", cart_cmd))
     application.add_handler(CommandHandler("movies", movies_cmd))
     application.add_handler(CommandHandler("browsebundles", browse_bundles_cmd))
@@ -15327,6 +17603,8 @@ def setup_handlers():
     except Exception as e:
         logger.error(f"Re-engage scheduler error: {e}")
     application.add_handler(CommandHandler("confronterking", confronterking_cmd))
+    application.add_handler(CommandHandler("confronterking2", confronterking2_cmd))
+    application.add_handler(CommandHandler("confronterking3", confronterking3_cmd))
     application.add_handler(CommandHandler("confronterkingcancel", confronterkingcancel_cmd))
     application.add_handler(CommandHandler("confronterupload", confronterupload_cmd))
     application.add_handler(CommandHandler("confronteruploaddone", confronteruploaddone_cmd))
@@ -15335,6 +17613,8 @@ def setup_handlers():
     application.add_handler(CommandHandler("kingdeliver", kingdeliver_cmd))
     application.add_handler(CommandHandler("cancelking", cancelking_cmd))
     application.add_handler(CommandHandler("confronterisundefeated", confronterisundefeated_cmd))
+    application.add_handler(CommandHandler("uploadtrending", uploadtrending_cmd))
+    application.add_handler(CommandHandler("uploadrequested", uploadrequested_cmd))
 
     application.add_handler(CommandHandler("stats", stats_cmd))
     application.add_handler(CommandHandler("monthlyusers", monthlyusers_cmd))
@@ -15354,13 +17634,20 @@ def setup_handlers():
     application.add_handler(CommandHandler("togglepayhero", togglepayhero_cmd))
     application.add_handler(CommandHandler("setpayherochannel", setpayherochannel_cmd))
     application.add_handler(CommandHandler("togglecart", togglecart_cmd))
+    application.add_handler(CommandHandler("togglewallet", togglewallet_cmd))
     application.add_handler(CommandHandler("toggledisplay", toggle_display_mode_cmd))
     application.add_handler(CommandHandler("setdefaultstyle", setdefaultstyle_cmd))
     application.add_handler(CommandHandler("setmenustyle", setmenustyle_cmd))
     application.add_handler(CommandHandler("togglegenre", toggle_genre_cmd))
     application.add_handler(CommandHandler("togglegenre1", toggle_genre1_cmd))
+    application.add_handler(CommandHandler("togglegenrelatest", toggle_genrelatest_cmd))
+    application.add_handler(CommandHandler("toggleking", toggleking_cmd))
+    application.add_handler(CommandHandler("togglefont", togglefont_cmd))
+    application.add_handler(CommandHandler("togglebuttonfont", togglebuttonfont_cmd))
     application.add_handler(CommandHandler("togglelimit", togglelimit_cmd))
     application.add_handler(CommandHandler("clear_pending", clear_pending_cmd))
+    application.add_handler(CommandHandler("canceluseractions", canceluseractions_cmd))
+    application.add_handler(CommandHandler("cancelalluserreactions", cancelalluserreactions_cmd))
     application.add_handler(CommandHandler("cancel", cancel_reply_cmd))
     application.add_handler(CommandHandler("upload", upload_cmd))
     application.add_handler(CommandHandler("cancelupload", cancel_upload_cmd))
@@ -15409,6 +17696,7 @@ def setup_handlers():
     application.add_handler(CallbackQueryHandler(handle_upload_price_callback, pattern=r"^upload_price_"))
     application.add_handler(CallbackQueryHandler(handle_upload_channel_callback, pattern=r"^(upload_channel_|upload_cancel$)"))
     application.add_handler(CallbackQueryHandler(handle_confronter_king_channel_callback, pattern=r"^ck_channel_"))
+    application.add_handler(CallbackQueryHandler(handle_confronter_king_channel_callback, pattern=r"^ck2_group_"))
     application.add_handler(CallbackQueryHandler(handle_confronter_king_channel_callback, pattern=r"^ck_cancel$"))
     application.add_handler(CallbackQueryHandler(handle_confronter_king_price_callback, pattern=r"^ck_price_"))
     application.add_handler(CallbackQueryHandler(handle_callback))
@@ -17534,6 +19822,60 @@ def makamesco_callback():
 
             async def _deliver():
                 try:
+                    # Wallet top-up (ref starts with wtop_ or pending/payment flagged)
+                    pay_rec = None
+                    try:
+                        if payments_collection is not None and ref:
+                            pay_rec = payments_collection.find_one({"reference": ref})
+                    except Exception:
+                        pay_rec = None
+                    is_wtop = is_wallet_topup_payment(reference=ref, pending=pending, payment_record=pay_rec)
+                    if is_wtop:
+                        try:
+                            top_amt = int(
+                                (pay_rec or {}).get("amount")
+                                or pending.get("price")
+                                or pending.get("amount")
+                                or amount
+                                or 0
+                            )
+                        except Exception:
+                            top_amt = int(amount or 0)
+                        pay, credit, bonus = wallet_topup_credit(top_amt)
+                        new_bal = add_wallet_balance(user_id, credit, reason="topup", ref=ref)
+                        try:
+                            if payments_collection is not None and ref:
+                                payments_collection.update_one(
+                                    {"reference": ref},
+                                    {"$set": {
+                                        "status": "success",
+                                        "is_wallet_topup": True,
+                                        "type": "wallet_topup",
+                                        "credited": credit,
+                                        "bonus": bonus,
+                                        "paid_at": datetime.utcnow(),
+                                    }},
+                                    upsert=True,
+                                )
+                        except Exception:
+                            pass
+                        bonus_line = f"\n{style_sub('Bonus')}: +{bonus} KES" if bonus else ""
+                        await application.bot.send_message(
+                            chat_id=chat_id,
+                            text=add_footer(
+                                f"✅ {style_title('Wallet topped up')}\n"
+                                f"{style_sub('Credited')}: +{credit} KES{bonus_line}\n"
+                                f"{style_sub('Balance')}: {new_bal} KES"
+                            ),
+                            parse_mode=ParseMode.HTML,
+                            reply_markup=InlineKeyboardMarkup([
+                                [InlineKeyboardButton("💳 My Wallet", callback_data="wallet_home")],
+                                [InlineKeyboardButton("🏠 Home", callback_data="back")],
+                            ]),
+                        )
+                        logger.info(f"Wallet topup (makamesco) user={user_id} pay={pay} credit={credit} bonus={bonus} bal={new_bal} ref={ref}")
+                        return
+
                     if is_subscription and plan:
                         create_subscription(user_id, plan, ref or checkout_id)
                         plan_info = get_subscription_plans().get(plan, {})
@@ -18416,11 +20758,10 @@ def album_post():
     if caption_override:
         caption = apply_premium_emojis(caption_override)
     else:
-        price_line = f"● One movie {unit}KES  ● {n} movie(s) · {pay_total} KES"
+        price_line = f"● {style_title('One movie')} {style_title(str(unit)+'KES')}  ● {style_title(str(n)+' movie(s)')} · {style_title(str(pay_total)+' KES')}"
         if discount > 0:
             price_line += f"  (🎁 {n//5} free)"
-        # titles_block uses ONE arrow for whole album; keep 👇 tip line
-        caption = f"<b>{escape_html(album_title)}</b>\n\n{titles_block}\n\n{price_line}\n👇 Tap a movie to get it, or GET ALL ONCE"
+        caption = f"<b>{escape_html(album_title)}</b>\n\n{titles_block}\n\n{price_line}\n{style_sub('👇 Tap a movie to get it, or GET ALL ONCE')}"
         try:
             caption = apply_premium_emojis(caption)
         except Exception:
@@ -18543,6 +20884,7 @@ if __name__ == '__main__':
                 BotCommand("myplanmovies", "📋 Rewatch movies from your plan library"),
                 BotCommand("checksubscription", "📊 Check subscription status & remaining"),
                 BotCommand("checkpayment", "💰 Check pending payment"),
+                BotCommand("wallet", "💰 My wallet / top up"),
                 BotCommand("cart", "🛒 View your shopping cart"),
                 BotCommand("moremovies", "📺 Browse movie channels"),
                 BotCommand("claimfree", "🎁 Claim free movie after 5 purchases"),
